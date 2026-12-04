@@ -94,6 +94,13 @@ impl FileSystem for ExternalFileSystem {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let mut file = self.0.open(path)?;
+            // 安卓上是主进程里的 miniquad 线程在 poll 这个 future，那里没有 tokio 运行时，
+            // `spawn_blocking` 会直接 panic —— 没有运行时的时候就同步读。
+            if tokio::runtime::Handle::try_current().is_err() {
+                let mut res = Vec::new();
+                file.read_to_end(&mut res)?;
+                return Ok(res);
+            }
             tokio::task::spawn_blocking(move || {
                 let mut res = Vec::new();
                 file.read_to_end(&mut res)?;
@@ -302,6 +309,10 @@ pub async fn spawn_task<R: Send + 'static>(f: impl FnOnce() -> Result<R> + Send 
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        // 同上：没有 tokio 运行时（安卓主进程渲染线程）就直接同步跑。
+        if tokio::runtime::Handle::try_current().is_err() {
+            return f();
+        }
         Ok(tokio::task::spawn_blocking(f).await??)
     }
 }
@@ -434,32 +445,51 @@ pub async fn fix_info(fs: &mut dyn FileSystem, info: &mut ChartInfo) -> Result<(
         info.chart = chart.to_owned();
         if let Ok(s) = String::from_utf8(fs.load_file(&info.chart).await?) {
             if let Ok(mut value) = serde_json::from_str::<Value>(&s) {
+                // 每个字段都必须是可选的：RPE 谱面的 META 经常缺一两项（没有 illustration /
+                // composer 很常见，手改过的谱面还会缺 background）。以前这里是全 String，
+                // 只要缺一项 serde 就整体反序列化失败 —— 于是曲名、谱师、难度全都读不出来，
+                // 界面上这张谱面看起来「什么信息都没有」。现在逐字段取值，缺谁跳过谁。
                 #[derive(Deserialize)]
                 struct RPEMeta {
-                    name: String,
-                    difficulty: String,
-                    background: String,
-                    charter: String,
+                    name: Option<String>,
+                    difficulty: Option<String>,
+                    background: Option<String>,
+                    charter: Option<String>,
                     composer: Option<String>,
                     illustration: Option<String>,
-                    song: String,
+                    song: Option<String>,
                 }
-                if let Ok(mut meta) = serde_json::from_value::<RPEMeta>(value["META"].take()) {
-                    info.name = meta.name;
-                    infer_diff(info, &meta.difficulty);
-                    info.difficulty = meta.difficulty;
-                    info.charter = meta.charter;
-                    if let Some(val) = meta.composer {
-                        info.composer = val;
+                match serde_json::from_value::<RPEMeta>(value["META"].take()) {
+                    Ok(mut meta) => {
+                        if let Some(val) = meta.name.filter(|it| !it.trim().is_empty()) {
+                            info.name = val;
+                        }
+                        if let Some(val) = meta.difficulty.filter(|it| !it.trim().is_empty()) {
+                            infer_diff(info, &val);
+                            info.difficulty = val;
+                        }
+                        if let Some(val) = meta.charter.filter(|it| !it.trim().is_empty()) {
+                            info.charter = val;
+                        }
+                        if let Some(val) = meta.composer.filter(|it| !it.trim().is_empty()) {
+                            info.composer = val;
+                        }
+                        if let Some(val) = meta.illustration.filter(|it| !it.trim().is_empty()) {
+                            info.illustrator = val;
+                        }
+                        if illustration.is_none() {
+                            if let Some(mut path) = meta.background {
+                                illustration = get(fs, &mut path).await?;
+                            }
+                        }
+                        if music.is_none() {
+                            if let Some(mut path) = meta.song {
+                                music = get(fs, &mut path).await?;
+                            }
+                        }
                     }
-                    if let Some(val) = meta.illustration {
-                        info.illustrator = val;
-                    }
-                    if illustration.is_none() {
-                        illustration = get(fs, &mut meta.background).await?;
-                    }
-                    if music.is_none() {
-                        music = get(fs, &mut meta.song).await?;
+                    Err(err) => {
+                        warn!("cannot parse chart META, falling back to file probing: {err}");
                     }
                 }
             }
@@ -541,14 +571,48 @@ fn info_from_yaml(bytes: &[u8]) -> Result<ChartInfo> {
 }
 
 pub async fn load_info(fs: &mut dyn FileSystem) -> Result<ChartInfo> {
+    // 读到的信息文件解析失败时**不能直接报错**：那样整张谱面的信息就全空了。
+    // 退回「按文件推断」（下面的 fix_info），至少还能拿到曲名 / 曲师 / 谱师。
     let mut info = if let Ok(bytes) = fs.load_file(":info").await {
-        info_from_yaml(&bytes)?
+        match info_from_yaml(&bytes) {
+            Ok(info) => info,
+            Err(err) => {
+                warn!("cannot parse :info, inferring: {err}");
+                let mut fallback = ChartInfo::default();
+                fix_info(fs, &mut fallback).await?;
+                return Ok(fallback);
+            }
+        }
     } else if let Ok(bytes) = fs.load_file("info.yml").await {
-        info_from_yaml(&bytes)?
+        match info_from_yaml(&bytes) {
+            Ok(info) => info,
+            Err(err) => {
+                warn!("cannot parse info.yml, inferring: {err}");
+                let mut fallback = ChartInfo::default();
+                fix_info(fs, &mut fallback).await?;
+                return Ok(fallback);
+            }
+        }
     } else if let Ok(bytes) = fs.load_file("info.txt").await {
-        info_from_txt(&bytes_to_text_auto(&bytes))?
+        match info_from_txt(&bytes_to_text_auto(&bytes)) {
+            Ok(info) => info,
+            Err(err) => {
+                warn!("cannot parse info.txt, inferring: {err}");
+                let mut fallback = ChartInfo::default();
+                fix_info(fs, &mut fallback).await?;
+                return Ok(fallback);
+            }
+        }
     } else if let Ok(bytes) = fs.load_file("info.csv").await {
-        info_from_csv(&bytes_to_text_auto(&bytes))?
+        match info_from_csv(&bytes_to_text_auto(&bytes)) {
+            Ok(info) => info,
+            Err(err) => {
+                warn!("cannot parse info.csv, inferring: {err}");
+                let mut fallback = ChartInfo::default();
+                fix_info(fs, &mut fallback).await?;
+                return Ok(fallback);
+            }
+        }
     } else {
         warn!("none of info.yml, info.txt and info.csv is found, inferring");
         let mut info = ChartInfo::default();

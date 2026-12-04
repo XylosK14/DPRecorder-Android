@@ -417,6 +417,8 @@
   "chart-mod-copy-offset-tip": "几份以中轴左右对称散开的总跨度",
   "chart-mod-hide": "隐藏按键",
   "chart-mod-hide-tip": "按键不画出来，判定照常",
+  "chart-mod-force-tween": "崩坏模式",
+  "chart-mod-force-tween-tip": "开启后所有动画缓动崩坏，产生特殊画面效果",
   "chart-mod-random-pos": "随机位置",
   "chart-mod-random-pos-tip": "按键横向位置随机打散，判定线不动",
   "chart-mod-random-pos-range": "随机幅度",

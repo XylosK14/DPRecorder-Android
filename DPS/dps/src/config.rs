@@ -646,6 +646,10 @@ pub struct Config {
     /// 「谱面修改 · 隐藏按键」：按键整颗不画出来（连判定范围、待判染色、强制定位挖洞一起跳过），
     /// 判定照常按时间那条链路走。与纯配置谱面 / 定轨谱面 / 陈列按键 / 按键那一类互斥。默认关闭。
     pub chart_mod_hide: bool,
+    /// 「谱面修改 · 24 缓动」：渲染时把判定线与按键的全部动画（位移 / 旋转 / 缩放 / 透明度 /
+    /// 高度 / 颜色等所有关键帧，含嵌套事件）的缓动统一改成 RPE 24 号缓动（Back InOut）。
+    /// 可与任何改谱功能叠加，默认关闭。
+    pub chart_mod_force_tween: bool,
     pub bg_blurriness: f32,
 
     pub max_particles: usize,
@@ -934,6 +938,7 @@ impl Default for Config {
             chart_mod_arrange_speed: 2.8,
             chart_mod_order: Vec::new(),
             chart_mod_hide: false,
+            chart_mod_force_tween: false,
             bg_blurriness: 80.,
 
             max_particles: 5000,

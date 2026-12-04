@@ -21,9 +21,14 @@ dist/
 dist-ssr/
 coverage/
 
-# ── Tauri 生成物（capabilities 的 schema，构建时由 tauri-build 重新生成）───
-# 带 `**/` 前缀才会在任意深度生效（`gen/schemas/` 这种写法只匹配仓库根）。
-**/gen/schemas/
+# ── Tauri 生成物（安卓工程与 capabilities schema，由 tauri-build 本地生成，上游不跟踪）───
+# 带 `**/` 前缀才会在任意深度生效。整个 gen 目录（含安卓工程、build 产物、jniLibs 大 .so）都不提交。
+**/gen/
+
+# ── 本机大文件（工具链/命令行压缩包，不随仓库分发）───
+cmdline.zip
+ndk.zip
+rustup.sh
 
 # ── 本机 Cargo 配置（沙箱对策，本机专用、不随仓库分发）─────────────────────
 .cargo/

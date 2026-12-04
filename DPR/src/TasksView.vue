@@ -795,21 +795,30 @@ function coverUrl(task: Task) {
               <v-icon class="task-row__chevron" size="20">mdi-chevron-down</v-icon>
             </div>
 
-            <!-- 进度条：渲染/混音阶段走百分比，加载与混音准备阶段走不确定态。
-                 这里必须用逐项比较（而不是 `[…].includes(...)`）：`v-if` 的等值比较
-                 才能让 vue-tsc 把 `item.status` 收窄到带 `progress` 的那几支。 -->
-            <v-progress-linear
-              v-if="item.status.type === 'rendering' || item.status.type === 'mixing_sfx' || item.status.type === 'paused'"
-              :model-value="item.status.progress * 100"
-              height="6"
-              rounded
-            ></v-progress-linear>
-            <v-progress-linear
+            <!-- 进度条：自定义白条滑动动画（白条从左往右滑，到头消失后循环）。
+                 不依赖 Vuetify 的 IntersectionObserver / 主题变量，避免部分 WebView 上
+                 动画暂停或背景轨道整条发白。暂停时动画停在原地。 -->
+            <!-- 真实进度条：渲染 / 混音 / 暂停按百分比填充；加载 / 混音准备无百分比，
+                 走白条滑动的不确定态。全部自绘，不依赖 Vuetify 主题变量，避免部分 WebView 整条发白。 -->
+            <div
+              v-if="
+                item.status.type === 'rendering' ||
+                item.status.type === 'mixing_sfx' ||
+                item.status.type === 'paused'
+              "
+              class="task-progress"
+            >
+              <span
+                class="task-progress__fill"
+                :style="{ width: (item.status.progress * 100).toFixed(2) + '%' }"
+              ></span>
+            </div>
+            <div
               v-else-if="item.status.type === 'loading' || item.status.type === 'mixing'"
-              :indeterminate="true"
-              height="6"
-              class="glow-spinner"
-            ></v-progress-linear>
+              class="task-progress"
+            >
+              <span class="task-progress__fill task-progress__fill--indeterminate"></span>
+            </div>
 
             <!-- 拉开后的详细信息：顶部横幅复用渲染页「谱面信息」那块 Hero
                  （曲绘 + 曲名 + 难度徽章 + 曲师/画师/谱师），下面是状态 / 谱面路径 / 操作按钮 -->
@@ -948,7 +957,7 @@ function coverUrl(task: Task) {
         <v-card-text style="padding-bottom: 0px;">
           <div
             class="block whitespace-pre overflow-auto log-card-msg user-select"
-            style="height: calc(100vh - 240px);"
+            style="height: calc(100% - 240px);"
             v-html="filteredOutputDialogMessage"
           ></div>
           <v-combobox
@@ -1100,6 +1109,47 @@ function coverUrl(task: Task) {
   margin: 5px;
   border: 0.5px solid var(--phi-border-l3);
   box-shadow: var(--phi-elevation-soft);
+}
+
+/* ---------- 自绘进度条：确定态按百分比填充，不确定态白条滑动 ---------- */
+.task-progress {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 9999px;
+  /* 暗轨道，颜色写死，不依赖主题变量 */
+  background: #ffffff14;
+}
+
+.task-progress__fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  border-radius: 9999px;
+  background: #ffffff;
+  filter: drop-shadow(0 0 8px #ffffff80);
+  transition: width 0.2s ease;
+  will-change: width;
+}
+
+/* 不确定态：固定宽度的白条循环右滑 */
+.task-progress__fill--indeterminate {
+  width: 35%;
+  transition: none;
+  animation: task-progress-slide 1.4s linear infinite;
+  will-change: transform;
+}
+
+/* 白条自身宽 35%：起点 -100% 完全藏到轨道左侧，终点 ~286% 完全驶出右侧 */
+@keyframes task-progress-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(286%);
+  }
 }
 
 .task-card:hover {

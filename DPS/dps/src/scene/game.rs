@@ -359,7 +359,7 @@ macro_rules! reset_music_speed {
         let now = $tm.now();
         $tm.speed = $res.config.speed as _;
         $tm.seek_to(now);
-        $self.music.seek_to(now).ok();
+        $self.music.seek_to(now as f32).ok();
     }};
 }
 
@@ -483,6 +483,16 @@ impl GameScene {
     }
     
 
+
+fn dpr_trace(msg: &str) {
+    if let Ok(path) = std::env::var("DPR_TRACE_FILE") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "[dps] {msg}");
+        }
+    }
+}
+
     pub async fn load_chart(fs: &mut dyn FileSystem, info: &ChartInfo, config: &Config) -> Result<(Chart, ChartFormat)> {
         let extra = if config.render_extra {
             if let Some(extra) = fs.load_file("extra.json").await.ok().map(String::from_utf8).transpose()? {
@@ -495,7 +505,9 @@ impl GameScene {
         } else {
             ChartExtra::default()
         };
+        Self::dpr_trace("chart:extra-done");
         let bytes = Self::load_chart_bytes(fs, info).await.context("Failed to load chart")?;
+        Self::dpr_trace(&format!("chart:bytes-ok len={}", bytes.len()));
         let text = std::str::from_utf8(&bytes);
         let format = info.format.clone().unwrap_or_else(|| {
             if let Ok(text) = text {
@@ -512,6 +524,7 @@ impl GameScene {
                 ChartFormat::Pbc
             }
         });
+        Self::dpr_trace("chart:format-detected");
         let mut chart = match format {
             ChartFormat::Rpe => parse_rpe(&text?, fs, extra).await,
             ChartFormat::Pgr => parse_phigros(&text?, extra),
@@ -707,7 +720,7 @@ impl GameScene {
         }
         let time = time.max(0.);
         tm.seek_to(time);
-        self.music.seek_to(time)?;
+        self.music.seek_to(time as f32)?;
         if playing {
             self.music.play()?;
         } else {
@@ -1440,14 +1453,14 @@ impl GameScene {
                     Some(1) => {
                         if self.mode == GameMode::Exercise && tm.now() > self.exercise_range.end as f64 && self.exercise_range.end - 0.1 < res.track_length {
                             tm.seek_to(self.exercise_range.start as f64);
-                            self.music.seek_to(self.exercise_range.start as f64)?;
+                            self.music.seek_to(self.exercise_range.start as f32)?;
                         }
                         self.music.play()?;
                         let now = tm.now();
                         tm.speed = res.config.speed as _;
                         tm.resume();
                         tm.seek_to(now - 1.);
-                        self.music.seek_to(now - 1.)?;
+                        self.music.seek_to((now - 1.) as f32)?;
                         self.pause_rewind = PauseRewind {
                             time: Some(tm.now()),
                             duration: Some(1.0),
@@ -1618,7 +1631,7 @@ impl GameScene {
                             self.res.config.speed = (v / UI_SPEED_STEP).round() * UI_SPEED_STEP;
                         } else if *ctrl == 0 {
                             tm.seek_to(p as f64);
-                            self.music.seek_to(p as f64)?;
+                            self.music.seek_to(p as f32)?;
                         } else {
                             *(if *ctrl == -1 {
                                 &mut self.exercise_range.start
@@ -1901,7 +1914,7 @@ impl Scene for GameScene {
             }
             State::BeforeMusic => {
                 if time >= 0.0 {
-                    self.music.seek_to(time as f64)?;
+                    self.music.seek_to(time as f32)?;
                     self.music.play()?;
                     self.state = State::Playing;
                 }
@@ -2035,7 +2048,7 @@ impl Scene for GameScene {
                     if (tm.speed - res.config.speed as f64).abs() > 1e-3 {
                         reset_music_speed!(self, res, tm);
                     }
-                    self.music.seek_to(now)?;
+                    self.music.seek_to(now as f32)?;
                     self.music.play()?;
                     tm.seek_to(now);
                     tm.resume();
@@ -2071,7 +2084,7 @@ impl Scene for GameScene {
             }
             if is_key_pressed(KeyCode::Right) {
                 res.time += 5.;
-                let dst = (self.music.position() + 5.).min(res.track_length as f64);
+                let dst = (self.music.position() + 5.).min(res.track_length as f32);
                 self.music.seek_to(dst)?;
                 tm.seek_to(dst as f64);
 

@@ -296,7 +296,6 @@ where
         let meta = event.metadata();
 
         let timestamp = Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string();
-        #[cfg(not(target_os = "android"))]
         let level = match *meta.level() {
             Level::TRACE => "TRACE",
             Level::DEBUG => "DEBUG",

@@ -66,3 +66,8 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.dps-main]
 opt-level = 2
+
+# 安卓离屏渲染（EGL pbuffer）需要给 miniquad 的 android 后端打补丁：
+# 没有 Surface 时也要能建出 GL 上下文，见 third_party/miniquad/src/native/android.rs。
+[patch."https://github.com/Mivik/prpr-miniquad.git"]
+miniquad = { path = "third_party/miniquad" }

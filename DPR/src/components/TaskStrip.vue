@@ -114,14 +114,14 @@ watch(activeTask, () => void nextTick(clamp));
             <span v-if="activeDiffTier && activeDiffLvl" class="task-strip__diff-lvl">Lv.{{ activeDiffLvl }}</span>
           </span>
         </div>
-        <v-progress-linear
-          class="task-strip__bar"
-          :class="{ 'glow-spinner': activeIndeterminate }"
-          :model-value="activeProgress"
-          :indeterminate="activeIndeterminate"
-          height="6"
-          rounded
-        ></v-progress-linear>
+        <!-- 与任务卡片同款：有百分比按真实进度填充，无百分比走白条滑动 -->
+        <div class="task-progress task-strip__bar">
+          <span
+            class="task-progress__fill"
+            :class="{ 'task-progress__fill--indeterminate': activeIndeterminate }"
+            :style="activeIndeterminate ? undefined : { width: activeProgress.toFixed(2) + '%' }"
+          ></span>
+        </div>
       </div>
     </div>
   </transition>
@@ -245,5 +245,42 @@ watch(activeTask, () => void nextTick(clamp));
 
 .task-strip__bar {
   width: 100%;
+}
+
+/* ---------- 自绘进度条（与 TasksView 保持一致） ---------- */
+.task-progress {
+  position: relative;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: #ffffff14;
+}
+
+.task-progress__fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  border-radius: 9999px;
+  background: #ffffff;
+  filter: drop-shadow(0 0 8px #ffffff80);
+  transition: width 0.2s ease;
+  will-change: width;
+}
+
+.task-progress__fill--indeterminate {
+  width: 35%;
+  transition: none;
+  animation: task-strip-progress-slide 1.4s linear infinite;
+  will-change: transform;
+}
+
+@keyframes task-strip-progress-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(286%);
+  }
 }
 </style>

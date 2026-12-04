@@ -562,6 +562,9 @@ pub struct RenderConfig {
     pub chart_mod_order: Vec<String>,
     /// 「谱面修改 · 隐藏按键」：按键整颗不画出来，判定照常。与其余谱面修改互斥
     pub chart_mod_hide: bool,
+    /// 「谱面修改 · 24 缓动」：渲染时把判定线与按键的全部动画缓动统一改成 RPE 24 号（Back InOut），
+    /// 可与任何改谱功能叠加，默认关闭
+    pub chart_mod_force_tween: bool,
     /// 「游玩分屏」：试玩时开两个窗口，主窗口放原谱面、副窗口放改过的谱面（仅对改谱面的功能生效，
     /// 见 [`RenderConfig::clear_chart_mods`]）。只影响试玩入口，不影响渲染成片。
     pub play_split_view: bool,
@@ -593,6 +596,7 @@ impl RenderConfig {
         self.chart_mod_random_pos = false;
         self.chart_mod_arrange = false;
         self.chart_mod_hide = false;
+        self.chart_mod_force_tween = false;
         self.chart_mod_order.clear();
     }
 
@@ -840,6 +844,7 @@ impl RenderConfig {
             chart_mod_arrange_speed: self.chart_mod_arrange_speed,
             chart_mod_order: self.chart_mod_order.clone(),
             chart_mod_hide: self.chart_mod_hide,
+            chart_mod_force_tween: self.chart_mod_force_tween,
             bg_blurriness: self.bg_blurriness,
 
             max_particles: self.max_particles,
@@ -1139,6 +1144,7 @@ impl Default for RenderConfig {
             chart_mod_arrange_speed: 2.8,
             chart_mod_order: Vec::new(),
             chart_mod_hide: false,
+            chart_mod_force_tween: false,
             play_split_view: false,
             bg_blurriness: 80.,
 
@@ -1310,6 +1316,15 @@ pub fn find_ffmpeg() -> Result<Option<String>> {
         let ffmpeg_path = resolve_ffmpeg_exe(&ffmpeg_path);
         if test_ffmpeg(&ffmpeg_path) {
             return Ok(Some(ffmpeg_path.display().to_string()));
+        }
+    }
+    // 安卓：FFmpeg 以 `libffmpeg.so` 的形式随 APK 一起装进 native 库目录
+    // （必须是 .so 且被解压出来，才能在 Android 10+ 的 W^X 限制下执行）。
+    #[cfg(target_os = "android")]
+    if let Some(dir) = crate::common::native_lib_dir() {
+        let bundled = dir.join("libffmpeg.so");
+        if test_ffmpeg(&bundled) {
+            return Ok(Some(bundled.display().to_string()));
         }
     }
     if test_ffmpeg("ffmpeg") {
@@ -1543,6 +1558,14 @@ pub fn get_encoder(
         return Some("mpeg4".to_string());
     };
 
+    // 安卓上没有 NVENC / QSV / AMF / VAAPI 这些桌面硬编，探测全都是 false，
+    // 最后会走到「不支持硬件加速」直接失败。这里统一用内置的 libx264（软件编码）。
+    #[cfg(target_os = "android")]
+    {
+        return Some("libx264".to_string());
+    }
+
+    #[allow(unreachable_code)]
     if !config.hardware_accel {
         if config.hevc {
             return Some("libx265".to_string());
@@ -1578,6 +1601,7 @@ pub fn get_encoder(
 
 pub fn test_encoder(ffmpeg: &String, encoder: &str) -> bool {
     crate::console!("[编码器] 测试 {}", encoder);
+    crate::trace_cli(&format!("encoder:test-start {encoder}"));
     let output = Command::new(ffmpeg)
         .args([
             "-f",
@@ -1841,17 +1865,25 @@ pub async fn generate_resource(
 
         Ok((fs, output_path, config, info))
     } else {
-        let mut stdin = std::io::stdin().lock();
-
-        let mut line = String::new();
-        stdin.read_line(&mut line)?;
-        let params: RenderParams = serde_json::from_str(line.trim())?;
+        // 安卓在主进程里渲染，参数不再来自 stdin，而是由 `inline_render` 直接塞进来。
+        let (params_line, output_line) = match crate::inline_render::params_lines() {
+            Some(lines) => lines,
+            None => {
+                let mut stdin = std::io::stdin().lock();
+                let mut first = String::new();
+                stdin.read_line(&mut first)?;
+                let mut second = String::new();
+                if generate_output {
+                    stdin.read_line(&mut second)?;
+                }
+                (first, second)
+            }
+        };
+        let params: RenderParams = serde_json::from_str(params_line.trim())?;
         let path = params.path;
 
         let output_path = if generate_output {
-            line.clear();
-            stdin.read_line(&mut line)?;
-            serde_json::from_str::<PathBuf>(line.trim())?
+            serde_json::from_str::<PathBuf>(output_line.trim())?
         } else {
             PathBuf::new()
         };
@@ -1884,6 +1916,11 @@ pub async fn generate_resource(
 /// 资源包与曲子里的音频不一定是 48kHz（自制材质包常见 44.1kHz），而渲染管线固定按 48000
 /// 合成 ⇒ 这里统一就地重采样，采样率对不上时只留一条 `warn`，不让整个渲染
 /// 因为这一条音频失败。
+/// `AudioClip` 给的是 `Frame(l, r)` 序列，渲染管线要的是**立体声交错**的 `f32`。
+fn clip_to_vec(clip: &AudioClip) -> Vec<f32> {
+    clip.frames().iter().flat_map(|f| [f.0, f.1]).collect()
+}
+
 fn resample_to(clip: &AudioClip, target_rate: u32, name: &str) -> AudioClip {
     let rate = clip.sample_rate();
     if rate == target_rate || rate == 0 {
@@ -1914,8 +1951,10 @@ pub async fn main(cmd: bool) -> Result<()> {
     // 渲染全程静音：引擎里的实时播放（AUTOPLAY 按键音、进水受击 / 死亡音效、BGM、结尾曲）
     // 只是在跑帧时被听见，成片的音轨全部由这个进程离线合成 / 混流 ⇒ 直接关掉实时播放。
     dps::ext::set_audio_silent(true);
+    crate::trace_cli("render:main-entry");
     let loading_time = Instant::now();
     let (mut fs, output_path, mut config, info) = generate_resource(cmd, true).await?;
+    crate::trace_cli("render:resource-ok");
     // 高性能模式的第一件事：在碰 GL / 建窗口**之前**把高能显卡偏好在进程上设好
     // （后面 `get_internal_gl()` 才会创建 GL 上下文）。见 `prefer_high_performance_gpu`。
     if config.high_performance {
@@ -1937,45 +1976,88 @@ pub async fn main(cmd: bool) -> Result<()> {
     let Some(ffmpeg) = find_ffmpeg()? else {
         bail!("FFmpeg not found")
     };
+    {
+        crate::trace_cli(&format!("render:ffmpeg-path={ffmpeg}"));
+        match cmd_hidden(&ffmpeg).arg("-version").output() {
+            Ok(out) => {
+                let first = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                crate::trace_cli(&format!(
+                    "render:ffmpeg-version status={:?} first={first}",
+                    out.status.code()
+                ));
+            }
+            Err(err) => crate::trace_cli(&format!("render:ffmpeg-probe-failed {err}")),
+        }
+    }
 
     let pause_requested = Arc::new(AtomicBool::new(false));
     if !cmd {
         let pause_requested = Arc::clone(&pause_requested);
-        let render_thread = std::thread::current();
-        std::thread::spawn(move || {
-            let stdin = std::io::stdin();
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match stdin.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => match line.trim() {
-                        "pause" => pause_requested.store(true, AtomicOrdering::SeqCst),
-                        "resume" => {
-                            pause_requested.store(false, AtomicOrdering::SeqCst);
-                            render_thread.unpark();
-                        }
-                        _ => {}
-                    },
-                    Err(_) => break,
+        #[cfg(not(target_os = "android"))]
+        {
+            // 桌面：控制命令走 stdin（pause / resume）
+            std::thread::spawn(move || {
+                let stdin = std::io::stdin();
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match stdin.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => match line.trim() {
+                            "pause" => pause_requested.store(true, AtomicOrdering::SeqCst),
+                            "resume" => {
+                                pause_requested.store(false, AtomicOrdering::SeqCst);
+                            }
+                            _ => {}
+                        },
+                        Err(_) => break,
+                    }
                 }
-            }
-        });
+            });
+        }
+        #[cfg(target_os = "android")]
+        {
+            // 安卓主进程内渲染：轮询 inline_render 的暂停标志，resume 时 unpark 帧循环
+            let render_thread = std::thread::current();
+            std::thread::spawn(move || loop {
+                let paused = crate::inline_render::is_paused();
+                pause_requested.store(paused, AtomicOrdering::SeqCst);
+                if !paused {
+                    render_thread.unpark();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            });
+        }
     }
 
+    crate::trace_cli("render:chart-loading");
     let (mut chart, format) = GameScene::load_chart(fs.deref_mut(), &info, &prpr_config)
         .await
         .with_context(|| tl!("load-chart-failed", "path" => info.chart.clone()))?;
+    crate::trace_cli("render:chart-ok");
     let res_pack = ResourcePack::from_path(prpr_config.res_pack_path.as_ref())
         .await
         .context("Failed to load resource pack")?;
+    crate::trace_cli("render:respack-ok");
     let sample_rate = 48000;
     let sample_rate_f64 = sample_rate as f64;
-    let music: Result<_> = async { AudioClip::new(fs.load_file(&info.music).await?) }.await;
+    crate::trace_cli("render:music-file-loading");
+    let music: Result<_> = async {
+        let bytes = fs.load_file(&info.music).await?;
+        crate::trace_cli(&format!("render:music-file-ok len={}", bytes.len()));
+        crate::trace_cli("render:music-decoding");
+        AudioClip::new(bytes)
+    }
+    .await;
+    crate::trace_cli("render:music-raw-ok");
     let music = music.with_context(|| tl!("load-music-failed", "path" => info.music.clone()))?;
     // 采样率不是 48kHz 的音频统一重采样到渲染管线用的 48kHz（见 `resample_to`）。
     let music = resample_to(&music, sample_rate, "music");
-    let music_length = music.length();
+    let music_length = music.length() as f64;
     let music_sample_rate = music.sample_rate();
 
     // 谱面修改本来在 `GameScene::new` 里做，但下面这条打击音轨是从 `chart` 的按键音头离线铺出来的 ——
@@ -1999,16 +2081,16 @@ pub async fn main(cmd: bool) -> Result<()> {
         .values()
         .max_by_key(|v| v.length().not_nan())
     {
-        sfx_longest.length()
+        sfx_longest.length() as f64
     } else {
-        sfx_drag.length()
+        sfx_drag.length() as f64
     };
 
-    let music = Array1::from_vec(music.to_vec());
-    let ending_music = Array1::from_vec(ending_music.to_vec());
-    let sfx_click = Array1::from_vec(sfx_click.to_vec());
-    let sfx_drag = Array1::from_vec(sfx_drag.to_vec());
-    let sfx_flick = Array1::from_vec(sfx_flick.to_vec());
+    let music = Array1::from_vec(clip_to_vec(&music));
+    let ending_music = Array1::from_vec(clip_to_vec(&ending_music));
+    let sfx_click = Array1::from_vec(clip_to_vec(&sfx_click));
+    let sfx_drag = Array1::from_vec(clip_to_vec(&sfx_drag));
+    let sfx_flick = Array1::from_vec(clip_to_vec(&sfx_flick));
 
     let mut gl = unsafe { get_internal_gl() };
 
@@ -2062,6 +2144,7 @@ pub async fn main(cmd: bool) -> Result<()> {
         ENCODER_LIST_AVC
     };
 
+    crate::trace_cli("render:encoder-probing");
     let ffmpeg_encoder =
         if let Some(ffmpeg_encoder) = get_encoder(&ffmpeg, &config, encoder_list, true) {
             ffmpeg_encoder
@@ -2070,6 +2153,7 @@ pub async fn main(cmd: bool) -> Result<()> {
         };
 
     crate::console!("[编码器] 选用 {}", ffmpeg_encoder);
+    crate::trace_cli(&format!("render:encoder={ffmpeg_encoder}"));
 
     // 高性能模式：把上下翻转挪进 GPU 的帧读回（见 `mark_readback_flip` 上的注释）。
     // 只有硬件编码器才这么做 —— 软件编码器的滤镜链在 CPU 上，改读回方向不改 `-vf` 会颠倒。
@@ -2136,7 +2220,7 @@ pub async fn main(cmd: bool) -> Result<()> {
     let mut extra_sfxs: HitSoundMap = HitSoundMap::with_capacity_and_hasher(16, Default::default());
 
     chart.hitsounds.iter().for_each(|(name, clip)| {
-        extra_sfxs.insert(name.clone(), Array1::from_vec(clip.to_vec()));
+        extra_sfxs.insert(name.clone(), Array1::from_vec(clip_to_vec(clip)));
     });
 
     let get_hitsound = |note: &Note| match &note.hitsound {
@@ -2230,6 +2314,10 @@ pub async fn main(cmd: bool) -> Result<()> {
                 send(IPCEvent::MixingSfx(num as u64));
             }
             for (pos, sfx, note_time, kind_tag, note_height) in kept_sfx_list {
+                if !cmd && crate::inline_render::is_canceled() {
+                    crate::trace_cli("render:canceled-during-sfx");
+                    return Ok(());
+                }
                 place_sfx(pos, sfx);
                 sfx_placed.push((pos, sfx, note_time, kind_tag, note_height));
                 if ipc {
@@ -2268,6 +2356,10 @@ pub async fn main(cmd: bool) -> Result<()> {
                 send(IPCEvent::MixingSfx(num as u64));
             }
             for (pos, sfx, note_time, kind_tag, note_height) in sfx_list {
+                if !cmd && crate::inline_render::is_canceled() {
+                    crate::trace_cli("render:canceled-during-sfx");
+                    return Ok(());
+                }
                 place_sfx(pos, sfx);
                 sfx_placed.push((pos, sfx, note_time, kind_tag, note_height));
                 if ipc {
@@ -2289,6 +2381,10 @@ pub async fn main(cmd: bool) -> Result<()> {
         let ending_time = Instant::now();
         let mut position_wrtie = 0;
         while position_wrtie < output_ending_music_len {
+            if !cmd && crate::inline_render::is_canceled() {
+                crate::trace_cli("render:canceled-during-ending");
+                return Ok(());
+            }
             let len = (ending_music.len()).min(output_ending_music_len - position_wrtie);
             let clip = ending_music.slice(s![..len]);
             let mut slice = output_ending_music.slice_mut(s![position_wrtie..position_wrtie + len]);
@@ -2687,6 +2783,7 @@ pub async fn main(cmd: bool) -> Result<()> {
         .stderr(Stdio::inherit())
         .spawn()
         .with_context(|| tl!("run-ffmpeg-failed"))?;
+    crate::trace_cli("render:ffmpeg-spawned");
     let mut input = proc.stdin.take().unwrap();
 
     // GPU 打包器：一张「宽 × yuv_height」的离屏贴图 + 一个把画面写成 yuv420p 字节的材质。
@@ -2710,6 +2807,8 @@ pub async fn main(cmd: bool) -> Result<()> {
     };
 
     const N: usize = 5; // Buffer Size
+    // 每帧读回用的内存缓冲（直接 glReadPixels 到这里，不经过 PBO）
+    let mut packed_buf: Vec<u8> = vec![0u8; packed_byte_size];
     let mut pbos: [GLuint; N] = [0; N];
     unsafe {
         use miniquad::gl::*;
@@ -2726,6 +2825,7 @@ pub async fn main(cmd: bool) -> Result<()> {
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     }
 
+    crate::trace_cli("render:pbo-ok");
     if ipc {
         send(IPCEvent::RenderFrame(video_frames));
     }
@@ -2741,6 +2841,12 @@ pub async fn main(cmd: bool) -> Result<()> {
     let _ = dps::core::water::take_sfx_events();
 
     for frame in 0..frames {
+        // 安卓：用户点了取消就立刻结束渲染（ffmpeg 随 input drop 退出），
+        // run_inline 会按取消标志把任务置为 Canceled
+        if !cmd && crate::inline_render::is_canceled() {
+            crate::trace_cli("render:canceled-by-user");
+            return Ok(());
+        }
         if !cmd && pause_requested.load(AtomicOrdering::SeqCst) {
             crate::console!("[渲染] 已暂停");
             if ipc {
@@ -2788,6 +2894,10 @@ pub async fn main(cmd: bool) -> Result<()> {
             } else {
                 "剩余约 --s".to_owned()
             };
+            crate::trace_cli(&format!(
+                "render:progress {:.0}% {frame}/{video_frames} used={used:.1}s",
+                progress
+            ));
             crate::common::console_progress(&format!(
                 "[渲染] {:.0}%（{}/{} 帧，已用 {:.1}s，{}）",
                 progress, frame, video_frames, used, estimate
@@ -2848,9 +2958,15 @@ pub async fn main(cmd: bool) -> Result<()> {
             read_h = vh;
         }
 
+        // 原先用 PBO + `glMapBuffer` 做异步读回，但这台设备的驱动在 pbuffer 表面上
+        // `glMapBuffer` 会永久阻塞（实测卡在第 4 帧第一次 map）。改成直接读进内存，
+        // 慢一点但绝不会挂住。
         unsafe {
             glBindFramebuffer(GL_READ_FRAMEBUFFER, readback_fbo);
-            glBindBuffer(GL_PIXEL_PACK_BUFFER, pbos[frame as usize % N]);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+            if frame < 4 {
+                crate::trace_cli(&format!("frame{frame}:read-start"));
+            }
             glReadPixels(
                 0,
                 0,
@@ -2858,34 +2974,26 @@ pub async fn main(cmd: bool) -> Result<()> {
                 read_h as _,
                 GL_RGBA,
                 GL_UNSIGNED_BYTE,
-                std::ptr::null_mut(),
+                packed_buf.as_mut_ptr() as _,
             );
-            if frame >= N as u64 - 1 {
-                glBindBuffer(GL_PIXEL_PACK_BUFFER, pbos[(frame + 1) as usize % N]);
-                let src: *const u8 =
-                    glMapBuffer(GL_PIXEL_PACK_BUFFER, 0x88B8 /* GL_READ_ONLY */);
-                if !src.is_null() {
-                    // 打包贴图比字节流长的那点尾巴（最多 3 字节）不能喂给 ffmpeg
-                    input.write_all(&std::slice::from_raw_parts(src, byte_size))?;
-                }
-                glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+            if frame < 4 {
+                crate::trace_cli(&format!("frame{frame}:read-ok"));
             }
+        }
+        // 打包贴图比字节流长的那点尾巴（最多 3 字节）不能喂给 ffmpeg
+        input.write_all(&packed_buf[..byte_size])?;
+        if frame < 4 {
+            crate::trace_cli(&format!("frame{frame}:write-ok"));
         }
 
         if ipc {
             send(IPCEvent::Frame);
         }
+        if frame % 100 == 0 {
+            crate::trace_cli(&format!("render:frame {frame}/{frames}"));
+        }
     }
     unsafe {
-        let start = (frames as usize + 1) % N;
-        for i in 0..N - 1 {
-            glBindBuffer(GL_PIXEL_PACK_BUFFER, pbos[(start + i) % N]);
-            let src: *const u8 = glMapBuffer(GL_PIXEL_PACK_BUFFER, 0x88B8 /* GL_READ_ONLY */);
-            if !src.is_null() {
-                input.write_all(&std::slice::from_raw_parts(src, byte_size))?;
-            }
-            glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
-        }
         glDeleteBuffers(N as _, pbos.as_ptr());
         if flip_fbo != 0 {
             glDeleteFramebuffers(1, &flip_fbo);
@@ -2899,6 +3007,10 @@ pub async fn main(cmd: bool) -> Result<()> {
     // 写成第二条 wav 交给下面那趟 remux。
     let drowned_notes = dps::core::water::take_drowned_notes();
     let mut sfx_wav: Option<TempPath> = None;
+    crate::trace_cli(&format!(
+        "render:sfx-probe volume_sfx={} volume_music={}",
+        volume_sfx, volume_music
+    ));
     // 注意：主 ffmpeg 那一趟的打击音轨是**静音占位**（见上面的 `write_silent_wav`），
     // 真正的打击音一律由这里写出的 `sfx_wav` 在最后的 remux 里混进去。
     // 因此只要铺过音（`sfx_placed` 非空）就必须写出这条 wav，否则普通渲染会丢掉全部打击音。
@@ -2930,6 +3042,10 @@ pub async fn main(cmd: bool) -> Result<()> {
             sample_rate,
             output_sfx.as_slice().unwrap(),
         )?;
+        crate::trace_cli(&format!(
+            "render:sfx-written len={} removed={}",
+            output_sfx_len, removed
+        ));
         sfx_wav = Some(wav);
     }
     if cmd {
@@ -3062,6 +3178,49 @@ fn write_silent_wav(ffmpeg: &str, output: &Path, sample_rate: u32, samples: usiz
 /// 48 kHz；事件时刻是引擎的**谱面时间**，按「音符音效」那套公式换算成视频里的位置
 /// （`before_time + (t - play_start_time) * speed_time_ratio`）。
 /// 音量已由引擎按 `water_sfx_volume` 施加在事件里，这里不再乘全局 `volume_sfx`（与实时播放一致）。
+/// `mix_water_sfx` 的兜底重混：只做最朴素的 amix（`[0:a]` 原音轨 + 进水音轨 + 打击音轨），
+/// 不带 `alimiter`、不带 `volume` 滤镜，避免某个滤镜在这台设备的 ffmpeg 上不被支持时
+/// 把整条打击音轨一起丢掉。
+fn retry_simple_amix(
+    ffmpeg: &str,
+    output_path: &Path,
+    water_wav: &Path,
+    sfx_wav: Option<&Path>,
+    mixed_path: &Path,
+) -> Result<()> {
+    let inputs = if sfx_wav.is_some() { 3 } else { 2 };
+    let chain = if sfx_wav.is_some() {
+        format!("[0:a][1:a][2:a]amix=inputs={inputs}:duration=first:normalize=0[a]")
+    } else {
+        format!("[0:a][1:a]amix=inputs={inputs}:duration=first:normalize=0[a]")
+    };
+    let mut remux = cmd_hidden(ffmpeg);
+    remux
+        .args(["-y", "-i"])
+        .arg(output_path)
+        .args(["-i"])
+        .arg(water_wav);
+    if let Some(path) = sfx_wav {
+        remux.args(["-i"]).arg(path);
+    }
+    let status = remux
+        .args(["-c:a", "aac", "-b:a", "320k", "-c:v", "copy"])
+        .args(["-filter_complex", &chain, "-map", "0:v:0", "-map", "[a]", "-f", "mp4"])
+        .args(["-loglevel", "warning"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .arg(mixed_path)
+        .spawn()
+        .with_context(|| tl!("run-ffmpeg-failed"))?
+        .wait()?;
+    if !status.success() {
+        crate::trace_cli("render:sfx-remux-retry-failed");
+        bail!("ffmpeg (simple amix) failed: {status}");
+    }
+    Ok(())
+}
+
 fn mix_water_sfx(
     ffmpeg: &str,
     output_path: &Path,
@@ -3084,7 +3243,7 @@ fn mix_water_sfx(
     for bytes in dps::core::water::hit_sfx_bytes().iter() {
         let clip = AudioClip::new(bytes.to_vec()).context("decode water sfx")?;
         let rate = clip.sample_rate().max(1) as f64;
-        let data = clip.to_vec();
+        let data = clip_to_vec(&clip);
         // `AudioClip` 不给声道字段，用「帧数 = 时长 × 采样率」反推，再夹到 1..=2 声道
         let frames = ((clip.length() as f64 * rate).round() as usize).max(1);
         let channels = (data.len() / frames).clamp(1, 2);
@@ -3104,16 +3263,24 @@ fn mix_water_sfx(
         }
         sources.push(out);
     }
-    if sources.is_empty() {
+    // 注意：进水音效素材来自可选的 appendant 包，没装时 `sources` 就是空的。
+    // 以前这里直接 return，会把**音符打击音效**（`sfx_wav`）一起吞掉 —— 表现出来就是
+    // 「背景音乐有、打击音效没有」。所以只有「进水音效和打击音效都没有」时才能早退。
+    let has_sources = !sources.is_empty();
+    if !has_sources && sfx_wav.is_none() {
         return Ok(());
     }
 
     // 2) 铺进一条与视频等长的缓冲区（末尾多留最长素材的长度）
     let longest = sources.iter().map(|s| s.len()).max().unwrap_or(0);
-    let total = ((video_length.max(0.) * sample_rate_f64).ceil() as usize) * 2 + longest;
+    let total = if has_sources {
+        ((video_length.max(0.) * sample_rate_f64).ceil() as usize) * 2 + longest
+    } else {
+        2
+    };
     let mut water = vec![0f32; total];
     let mut played = 0usize;
-    for &(time, idx, volume) in events {
+    for &(time, idx, volume) in events.iter().filter(|_| has_sources) {
         // 谱面时间 -> 视频里的位置（和 `place_sfx` 给音符音效用的是同一套换算）
         let position = before_time + (time - play_start_time) * speed_time_ratio;
         if position < 0. {
@@ -3139,6 +3306,14 @@ fn mix_water_sfx(
     if played == 0 && sfx_wav.is_none() {
         return Ok(());
     }
+    crate::trace_cli(&format!(
+        "render:sfx-mix sources={} events={} played={} sfx_wav={} volume={}",
+        sources.len(),
+        events.len(),
+        played,
+        sfx_wav.is_some(),
+        volume_sfx
+    ));
 
     // 3) 写成采样率与音轨一致的 wav
     let water_wav = TempPath::new("water");
@@ -3239,7 +3414,15 @@ fn mix_water_sfx(
         .with_context(|| tl!("run-ffmpeg-failed"))?
         .wait()?;
     if !status.success() {
+        crate::trace_cli("render:sfx-remux-failed");
         let _ = std::fs::remove_file(&mixed_path);
+        // 兜底：把打击音轨直接 amix 进去（不带 limiter / 音量补正），
+        // 只要有一处滤镜在这台设备上不被支持，也不至于整条打击音轨全丢。
+        if retry_simple_amix(ffmpeg, output_path, water_wav.path(), sfx_wav, &mixed_path).is_ok() {
+            crate::console!(warn, "[进水] 复杂混流失败，已退回简单 amix 混入音轨");
+            let _ = std::fs::rename(&mixed_path, output_path);
+            return Ok(());
+        }
         bail!("ffmpeg (water remux) failed: {status}");
     }
     std::fs::rename(&mixed_path, output_path).with_context(|| {

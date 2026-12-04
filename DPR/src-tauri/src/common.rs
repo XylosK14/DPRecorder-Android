@@ -15,6 +15,45 @@ use crate::render::RenderConfig;
 pub static CONFIG_DIR: OnceLock<PathBuf> = OnceLock::new();
 pub static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
+/// 安卓上的「程序目录」：`.so` 躺在 APK 的 lib 目录里且只读，没有桌面上「exe 旁边」这个概念，
+/// 所以给它挑一个可写的落脚点（外部私有目录优先，用户能用文件管理器 / USB 找到 output）。
+static APP_HOME: OnceLock<PathBuf> = OnceLock::new();
+
+/// 进程名在安卓上就是包名（可能是 `com.daogemm.dpr:remote` 这种带后缀的）。
+#[cfg(target_os = "android")]
+fn android_package() -> String {
+    std::fs::read("/proc/self/cmdline")
+        .ok()
+        .and_then(|bytes| {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            text.split('\0')
+                .next()
+                .map(|name| name.split(':').next().unwrap_or(name).to_owned())
+        })
+        .unwrap_or_else(|| "com.daogemm.dpr".to_owned())
+}
+
+#[cfg(target_os = "android")]
+fn android_home() -> PathBuf {
+    let pkg = android_package();
+    let candidates = [
+        PathBuf::from(format!("/storage/emulated/0/Android/data/{pkg}/files")),
+        PathBuf::from(format!("/data/user/0/{pkg}/files")),
+        PathBuf::from(format!("/data/data/{pkg}/files")),
+    ];
+    let home = candidates
+        .into_iter()
+        .find(|dir| std::fs::create_dir_all(dir).is_ok() && is_dir_writable(dir))
+        .unwrap_or_else(std::env::temp_dir);
+    // Rust 在安卓上的 `temp_dir()` 默认落到 `/data/local/tmp`（不可写），
+    // 先把 TMPDIR 指到我们自己的 tmp/ 再让 tempfile / ffmpeg 去用。
+    let tmp = home.join("tmp");
+    if std::fs::create_dir_all(&tmp).is_ok() {
+        std::env::set_var("TMPDIR", &tmp);
+    }
+    home
+}
+
 /// 是否往控制台打日志（「输出日志到控制台」开关，落在 `AppConfig::print_stderr`）。
 ///
 /// 开关本身在 `dps::log` 里（日志层的终端那一路也用同一个），这里只转调一下，
@@ -138,11 +177,63 @@ pub fn is_dir_writable(dir: &Path) -> bool {
     }
 }
 
+
+/// 安卓：native 库目录（`libdpr_lib.so` / `libffmpeg.so` / `libdprcli.so` 都在这儿）。
+/// 从 `/proc/self/maps` 找已加载的 `libdpr_lib.so` 的路径，父目录就是它 ——
+/// 比走 JNI 问 ApplicationInfo 简单，也不用碰 ndk-context。
+#[cfg(target_os = "android")]
+pub fn native_lib_dir() -> Option<PathBuf> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    maps.lines()
+        .filter_map(|line| line.split_whitespace().last())
+        .find(|path| path.ends_with("/libdpr_lib.so"))
+        .and_then(|path| Path::new(path).parent().map(Path::to_path_buf))
+}
+
+
+/// 安卓：把 native 库目录塞进 `LD_LIBRARY_PATH`。随包的 CLI 是裸 exec 起来的，
+/// 它要加载同目录的 `libc++_shared.so`，而 bionic 不会自己去找可执行文件所在目录。
+#[cfg(target_os = "android")]
+pub fn export_native_lib_path() {
+    if let Some(dir) = native_lib_dir() {
+        std::env::set_var("LD_LIBRARY_PATH", dir);
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn export_native_lib_path() {}
+
+/// 拉起「同一个程序的另一个入口」（渲染 / 预览 / 试玩）时用的可执行文件。
+/// 桌面就是 exe 本身；安卓上主程序是 APK 里的 `libdpr_lib.so`，没法 exec，
+/// 所以随包另带一份 CLI：`libdprcli.so` —— native 库目录里的文件才过得了 Android 10+ 的 W^X。
+pub fn spawn_exe() -> std::io::Result<PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        return native_lib_dir().map(|dir| dir.join("libdprcli.so")).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "android native lib dir not found")
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        std::env::current_exe()
+    }
+}
+
 /// exe 所在目录（受限环境里的兜底写点都挨着它）。
 pub fn exe_dir() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    #[cfg(target_os = "android")]
+    {
+        if APP_HOME.get().is_none() {
+            let _ = APP_HOME.set(android_home());
+        }
+        return APP_HOME.get().cloned();
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    }
 }
 
 /// 日志目录：默认 **`<程序目录>/logs`**，跟 `output/`、`config/` 做邻居（便携）；

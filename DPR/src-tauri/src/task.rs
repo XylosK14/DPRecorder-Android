@@ -444,6 +444,144 @@ impl Task {
         }
     }
 
+
+    /// 安卓：主进程内渲染。没有子进程 stdout 可读，改用内存通道收 IPC 事件。
+    #[cfg(target_os = "android")]
+    async fn run_inline(&self) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        use std::sync::{Arc, Mutex};
+
+        *self.status.lock().await = TaskStatus::Loading;
+        // 主进程里打点要落到用户能看到的文件里（和子进程同一个 render-trace.log）
+        if std::env::var("DPR_TRACE_FILE").is_err() {
+            if let Some(root) = crate::uri_import::external_root() {
+                std::env::set_var("DPR_TRACE_FILE", root.join("render-trace.log"));
+            }
+        }
+        crate::trace_cli(&format!("inline task #{} start", self.id));
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        crate::ipc::client::set_sink(tx);
+
+        let params = serde_json::to_string(&self.params)?;
+        let output = serde_json::to_string(&self.output)?;
+        let joined = Arc::new(Mutex::new(false));
+        let joined_slot = Arc::clone(&joined);
+        std::thread::Builder::new()
+            .name("dpr-render".into())
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || {
+                let _ = crate::inline_render::run(params, output);
+                if let Ok(mut flag) = joined_slot.lock() {
+                    *flag = true;
+                }
+            })?;
+
+        let mut done_duration: Option<f64> = None;
+        let start = std::time::Instant::now();
+        let mut total_frame: u64 = 0;
+        let mut frame_count: u64 = 0;
+        let mut total_mixing: u64 = 0;
+        let mut mixing_count: u64 = 0;
+        loop {
+            match rx.recv().await {
+                Some(line) => {
+                    if let Ok(event) = serde_json::from_str::<IPCEvent>(line.trim()) {
+                        match event {
+                            IPCEvent::Done(duration) => done_duration = Some(duration),
+                            IPCEvent::Loading => *self.status.lock().await = TaskStatus::Loading,
+                            IPCEvent::Mixing => *self.status.lock().await = TaskStatus::Mixing,
+                            IPCEvent::MixingSfx(total) => {
+                                total_mixing = total;
+                                *self.status.lock().await = TaskStatus::MixingSfx { progress: 0.0 };
+                            }
+                            IPCEvent::Sfx => {
+                                mixing_count += 1;
+                                *self.status.lock().await = TaskStatus::MixingSfx {
+                                    progress: if total_mixing == 0 {
+                                        0.0
+                                    } else {
+                                        mixing_count as f64 / total_mixing as f64
+                                    },
+                                };
+                            }
+                            IPCEvent::RenderFrame(total) => {
+                                total_frame = total;
+                                *self.status.lock().await = TaskStatus::Rendering {
+                                    progress: 0.0,
+                                    fps: 0,
+                                    estimate: 0.0,
+                                };
+                            }
+                            IPCEvent::Frame => {
+                                frame_count += 1;
+                                let used = start.elapsed().as_secs_f64();
+                                let fps = if used > 0.5 {
+                                    frame_count as f64 / used
+                                } else {
+                                    0.0
+                                };
+                                let progress = if total_frame == 0 {
+                                    0.0
+                                } else {
+                                    frame_count as f64 / total_frame as f64
+                                };
+                                let estimate = if fps > 0.1 {
+                                    (total_frame.saturating_sub(frame_count)) as f64 / fps
+                                } else {
+                                    0.0
+                                };
+                                *self.status.lock().await = TaskStatus::Rendering {
+                                    progress,
+                                    fps: fps as u64,
+                                    estimate,
+                                };
+                            }
+                            IPCEvent::Paused => {
+                                let mut status = self.status.lock().await;
+                                if let TaskStatus::Rendering { progress, .. } = *status {
+                                    *status = TaskStatus::Paused { progress };
+                                }
+                            }
+                            IPCEvent::Resumed => {}
+                        }
+                    }
+                }
+                None => break,
+            }
+        }
+
+        // 等渲染线程真正退出（事件通道收口后通常已经结束）
+        for _ in 0..600 {
+            if *joined.lock().unwrap() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        if self.request_cancel.load(Ordering::Relaxed) {
+            *self.status.lock().await = TaskStatus::Canceled {
+                output: String::new(),
+            };
+            return Ok(());
+        }
+
+        if let Some(duration) = done_duration {
+            *self.status.lock().await = TaskStatus::Done {
+                duration,
+                output: String::new(),
+            };
+        } else {
+            let mut message = String::from("渲染进程异常结束（未收到完成事件）");
+            if let Some(err) = crate::inline_render::take_error() {
+                message.push('\n');
+                message.push_str(&err);
+            }
+            *self.status.lock().await = TaskStatus::Failed { output: message };
+        }
+        Ok(())
+    }
+
     pub async fn run(&self) -> Result<()> {
         if self
             .request_cancel
@@ -458,15 +596,36 @@ impl Task {
             self.name,
             self.params.path.display()
         );
+        // 安卓走进程内渲染：exec 出来的子进程没有 Activity，EGL 会在
+        // `eglGetDisplay` 里卡死（已实测）。主进程有现成的 GL 环境，搬回来跑。
+        #[cfg(target_os = "android")]
+        {
+            return self.run_inline().await;
+        }
+
+
 
         *self.status.lock().await = TaskStatus::Loading;
 
-        let mut child = cmd_hidden(std::env::current_exe()?)
+        let mut child = cmd_hidden(crate::common::spawn_exe()?)
             .arg("render")
             .arg(ASSET_PATH.get().unwrap())
             // 它的 stderr 会被收进「输出」面板，面板按 ANSI 上色，所以让它照常带颜色码；
             // 落进日志文件之前 `log_line` 会把颜色码剥掉。
             .env("DPR_CONSOLE_ANSI", "1")
+            // 子进程没有 JVM，外部目录由父进程算好传进去，追踪日志才能写到用户看得见的地方
+            .env(
+                "DPR_EXTERNAL_DIR",
+                crate::uri_import::external_root()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+            )
+            .env(
+                "DPR_TRACE_FILE",
+                crate::uri_import::external_root()
+                    .map(|p| p.join("render-trace.log").display().to_string())
+                    .unwrap_or_default(),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -682,14 +841,18 @@ impl Task {
 
     pub fn cancel(&self) {
         self.request_cancel.store(true, Ordering::Relaxed);
+        // 安卓主进程内渲染：让引擎在下一帧立刻退出
+        crate::inline_render::request_cancel();
     }
 
     pub fn pause(&self) {
         self.request_pause.store(true, Ordering::Relaxed);
+        crate::inline_render::set_paused(true);
     }
 
     pub fn resume(&self) {
         self.request_pause.store(false, Ordering::Relaxed);
+        crate::inline_render::set_paused(false);
     }
 
     pub async fn to_view(&self) -> TaskView {

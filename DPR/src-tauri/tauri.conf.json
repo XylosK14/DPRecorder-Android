@@ -16,7 +16,9 @@
     "externalBin": [],
     "fileAssociations": [
       {
-        "ext": ["pez"],
+        "ext": [
+          "pez"
+        ],
         "name": "RPE Chart Bundle",
         "description": "RPE Chart Bundle",
         "role": "Viewer"
@@ -51,6 +53,9 @@
       "deb": {
         "depends": []
       }
+    },
+    "android": {
+      "minSdkVersion": 26
     }
   },
   "plugins": {},
@@ -80,5 +85,6 @@
       },
       "csp": "default-src 'self'; img-src 'self' asset: https://asset.localhost; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
     }
-  }
+  },
+  "version": "3.17.0"
 }

@@ -3,11 +3,53 @@
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" href="/favicon.ico" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>DPRecorder</title>
+    <style>
+      html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; }
+      #app { position: absolute; top: 0; left: 0; }
+      /* Vuetify 用 100vh 铺底；缩放下 vh 不等于屏幕高，所以这里全部改成 100% */
+      /* Vuetify 默认 100vh；在缩放画布里必须换成 100%，否则底下必然留空 */
+      .v-application, .v-application__wrap { height: 100vh !important; min-height: 100vh !important; }
+      #app .v-application, #app .v-application__wrap { height: 100% !important; min-height: 100% !important; }
+    </style>
+    <script>
+      // 缩放方案（最终版）：
+      //  #app 当成一块「逻辑画布」，尺寸 = 视口 / 缩放比(px)，
+      //  再用 transform: scale 画到屏幕上 —— 横竖都正好铺满。
+      //  内部 Vuetify 的 100vh 在画布里等于屏幕高度，所以必须用 CSS 把它改成 100%，
+      //  否则它就只填画布的 1/zoom（1.7/1.8 底部大空白就是这个）。
+      (function () {
+        var BASE_W = 1500;   // 逻辑宽度：越大字越小
+        var MIN_S = 0.45;
+        var MAX_S = 1;
+        function apply() {
+          var app = document.getElementById('app');
+          if (!app) return;
+          // 测量前先还原，避免上次的 scale 影响 clientWidth/Height
+          app.style.transform = 'none';
+          app.style.width = '100%';
+          app.style.height = '100%';
+          var vw = document.documentElement.clientWidth || window.innerWidth || 0;
+          var vh = document.documentElement.clientHeight || window.innerHeight || 0;
+          if (!vw || !vh) return;
+          var s = Math.min(MAX_S, Math.max(MIN_S, vw / BASE_W));
+          app.style.width = Math.round(vw / s) + 'px';
+          app.style.height = Math.round(vh / s) + 'px';
+          app.style.transform = 'scale(' + s + ')';
+          app.style.transformOrigin = 'top left';
+        }
+        apply();
+        document.addEventListener('DOMContentLoaded', apply);
+        setTimeout(apply, 120);
+        setTimeout(apply, 600);
+        window.addEventListener('resize', function () { setTimeout(apply, 60); });
+        window.addEventListener('orientationchange', function () { setTimeout(apply, 300); });
+      })();
+    </script>
   </head>
   <body>
-    <div id="app" />
+    <div id="app"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

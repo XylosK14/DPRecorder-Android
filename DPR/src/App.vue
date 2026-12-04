@@ -485,17 +485,7 @@ onUnmounted(() => {
         </button>
       </div>
       <div class="phi-titlebar__spacer" data-tauri-drag-region></div>
-      <div class="phi-titlebar__controls">
-        <button class="phi-winbtn" type="button" :title="t('minimize')" @click="appMinimize">
-          <i class="mdi mdi-window-minimize"></i>
-        </button>
-        <button class="phi-winbtn" type="button" :title="t('maximize')" @click="appMaximize">
-          <i class="mdi mdi-window-maximize"></i>
-        </button>
-        <button class="phi-winbtn phi-winbtn--close" type="button" :title="t('close')" @click="appClose()">
-          <i class="mdi mdi-window-close"></i>
-        </button>
-      </div>
+      <!-- 安卓版不显示窗口控制按钮（最小化 / 最大化 / 关闭），系统手势与返回键负责这些操作 -->
     </header>
 
     <div class="phi-frame">
@@ -803,7 +793,7 @@ html {
 .phi-frame {
   position: relative;
   display: flex;
-  height: 100vh;
+  height: 100%;
   padding-top: var(--phi-titlebar-height);
   overflow: hidden;
 }
@@ -1179,8 +1169,33 @@ html {
 }
 
 .v-btn {
-  color: var(--phi-label-primary);
+  /* 安卓 WebView 上这些 CSS 变量在某些容器里解析不出值（`var(--phi-label-*)` 拿不到颜色），
+     按钮文字就会退回继承色 → 深底深字，看起来「按钮上没有字」。这里直接写死白色，
+     保证任何变体（text / tonal / 自定义渐变）的按钮文字都看得见。 */
+  color: #fff !important;
   transition: background-color var(--phi-duration) var(--phi-ease);
+}
+
+/* 加载态也要保留文字：Vuetify 默认在 `loading` 时把 `.v-btn__content` 变成 opacity:0，
+   一旦某个 loading 标志因为异常没复位，按钮就永远是个「空白方块」——这正是安卓上
+   一堆按钮看起来没有字的原因。这里让文字和转圈同时可见。 */
+.v-btn--loading .v-btn__content,
+.v-btn--loading .v-btn__content > span {
+  opacity: 1 !important;
+  visibility: visible !important;
+}
+
+.v-btn .v-btn__content,
+.v-btn .v-btn__content > span {
+  color: inherit !important;
+  opacity: 1 !important;
+  visibility: visible !important;
+}
+
+/* 主操作按钮（渲染 / 批量渲染 等）：底色与文字都写死，不依赖主题色解析 */
+.v-btn.gradient-primary {
+  background: #7aaaff !important;
+  color: #14161c !important;
 }
 
 @keyframes Up {

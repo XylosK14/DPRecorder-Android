@@ -205,7 +205,7 @@ const {
   chartModSpreadHold, chartModSpreadHoldNoteType,
   chartModSpreadHoldInterval, chartModExtendHold, chartModExtendHoldBlank, chartModCopy,
   chartModCopyTimes, chartModCopyOffset, chartModRandomPos, chartModRandomPosRange, chartModArrange, chartModArrangeGap,
-  chartModArrangeLineY, chartModArrangeSpeed, chartModHide,
+  chartModArrangeLineY, chartModArrangeSpeed, chartModHide, chartModForceTween,
   aspectRatio, noteUniformScale, holdPartialCover,
   negativeLengthHold, holdParticleIntervalRatio, lineLength, previewStart,
   previewEnd,
@@ -1048,6 +1048,9 @@ defineExpose({
                而是在渲染前给按键打一个「不画」的标记）。没有齿轮、也没有序号 —— 它是单独一类，
                与纯配置谱面 / 定轨谱面 / 陈列按键 / 按键那一类互斥。 -->
           <CfgSwitch :label="t('chart-mod-hide')" v-model="chartModHide" :tip="t('chart-mod-hide-tip')" />
+          <!-- 「崩坏模式」：渲染时把判定线与按键的全部动画缓动崩坏，产生特殊画面效果。
+               只换补间函数、不参与互斥，可与任何改谱功能叠加，也没有齿轮与序号。 -->
+          <CfgSwitch :label="t('chart-mod-force-tween')" v-model="chartModForceTween" :tip="t('chart-mod-force-tween-tip')" />
           <!-- 「陈列按键」会把整张谱面收到一条基准线上，等于重排一遍，所以它和纯配置谱面 / 定轨
                谱面 / 隐藏按键 / 固定流速一样是单独一类：没有序号，与上面那几类互斥（见本分区开头的注释）。 -->
           <!-- 再往后是按键那六个功能（见 dps 的 `core::chart_mod`），各占一个齿轮弹窗、开关就是齿轮

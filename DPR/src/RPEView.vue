@@ -183,7 +183,7 @@ async function deleteAutoSave(chartName: string, chartPath: string) {
         </v-row>
       </v-form>
 
-      <v-virtual-scroll class="scroll-mask px-8" style="scrollbar-width: none; padding-top: 30px" :items="filteredCharts ?? undefined" item-key="id" height="calc(100vh - 160px)" item-height="300"> <!--transition="fade-transition"-->
+      <v-virtual-scroll class="scroll-mask px-8" style="scrollbar-width: none; padding-top: 30px" :items="filteredCharts ?? undefined" item-key="id" height="calc(100% - 160px)" item-height="300"> <!--transition="fade-transition"-->
         <template v-slot:default="{ item, index }">
           <v-card class="chart-card mb-8">
             <div class="d-flex flex-row align-stretch">

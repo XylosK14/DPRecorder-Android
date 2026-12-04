@@ -562,6 +562,8 @@ export interface RenderConfig {
   chartModOrder: string[];
   /** 「谱面修改 · 隐藏按键」：按键整颗不画出来，判定照常；单独一类，与其余谱面修改互斥 */
   chartModHide: boolean;
+  /** 「谱面修改 · 24 缓动」：渲染时把判定线与按键的全部动画缓动统一改成 24 缓动，可与任何改谱功能叠加 */
+  chartModForceTween: boolean;
   /** 「游玩分屏」：试玩时开两个窗口，主窗口放原谱面、副窗口放改过的谱面（仅对改谱面的功能生效） */
   playSplitView: boolean;
   bgBlurriness: number;
@@ -850,6 +852,7 @@ export const DEFAULT_RENDER_CONFIG: RenderConfig = {
   chartModArrangeSpeed: 2.8,
   chartModOrder: [],
   chartModHide: false,
+  chartModForceTween: false,
   playSplitView: false,
   bgBlurriness: 80,
 

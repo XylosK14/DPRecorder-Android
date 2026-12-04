@@ -31,7 +31,7 @@ use crate::{
     config::Config,
     core::{
         fixed_lane::Lanes, pure_config::SideLines, Anim, AnimFloat, AnimFloatF64, AnimVector, BpmList, JudgeLine, JudgeLineCache, JudgeLineKind, Keyframe, Note,
-        NoteKind, Object, StaticTween, Vector,
+        NoteKind, Object, StaticTween, TweenId, Tweenable, Vector,
     },
     judge::{HitSound, JudgeStatus},
 };
@@ -195,6 +195,8 @@ pub struct Mods {
     pub lane: Option<Lanes>,
     /// 隐藏按键：单独一类，落地时只改可见性。
     pub hide: bool,
+    /// 24 缓动：与上面六类都不冲突，在所有步骤落地之后统一替换全部关键帧缓动。
+    pub force_tween: bool,
 }
 
 impl Mods {
@@ -222,6 +224,7 @@ impl Mods {
                 })],
                 lane: None,
                 hide: false,
+                force_tween: config.chart_mod_force_tween,
             };
         }
         if config.fixed_lane_chart {
@@ -235,6 +238,7 @@ impl Mods {
                     third: config.fixed_lane_third,
                 }),
                 hide: false,
+                force_tween: config.chart_mod_force_tween,
             };
         }
         if config.chart_mod_hide {
@@ -242,6 +246,7 @@ impl Mods {
                 steps: Vec::new(),
                 lane: None,
                 hide: true,
+                force_tween: config.chart_mod_force_tween,
             };
         }
         if config.chart_mod_arrange {
@@ -253,6 +258,7 @@ impl Mods {
                 })],
                 lane: None,
                 hide: false,
+                force_tween: config.chart_mod_force_tween,
             };
         }
         if config.chart_mod_fixed_speed {
@@ -260,6 +266,7 @@ impl Mods {
                 steps: vec![Step::FixedSpeed(config.chart_mod_fixed_speed_value)],
                 lane: None,
                 hide: false,
+                force_tween: config.chart_mod_force_tween,
             };
         }
 
@@ -309,12 +316,13 @@ impl Mods {
             steps,
             lane: None,
             hide: false,
+            force_tween: config.chart_mod_force_tween,
         }
     }
 
     /// 一个功能都没开：`GameScene` 据此跳过整步转换。
     pub fn is_empty(&self) -> bool {
-        self.steps.is_empty() && self.lane.is_none() && !self.hide
+        self.steps.is_empty() && self.lane.is_none() && !self.hide && !self.force_tween
     }
 }
 
@@ -386,6 +394,49 @@ pub(crate) fn finish(lines: &mut [JudgeLine]) {
     refresh_double_hints(lines);
     for line in lines.iter_mut().filter(|it| editable(it)) {
         line.cache = JudgeLineCache::new(&mut line.notes);
+    }
+}
+
+/// RPE 24 号缓动对应的 `TWEEN_FUNCTIONS` 下标：RPE 24 = Out Elastic（见 `RPE_TWEEN_MAP[24]`，
+/// 即 `easing_from(TweenMajor::Elastic, TweenMinor::Out)` = 9*3+1 = 28）。
+const FORCE_TWEEN_ID: TweenId = 28;
+
+/// 24 缓动：把整张谱面里判定线与按键的全部关键帧缓动统一换成 Back InOut。
+///
+/// 改谱步骤可能新建关键帧（长条延长、长条填充、复制音符等），所以这一步必须在所有步骤之后跑，
+/// 新造出来的帧才不会漏掉。判定线与按键各自动画的全部字段都要走到，嵌套事件（`next` 链）递归处理。
+pub(crate) fn force_tween(lines: &mut [JudgeLine]) {
+    let tween = StaticTween::get_rc(FORCE_TWEEN_ID);
+    for line in lines.iter_mut() {
+        force_object_tween(&mut line.object, &tween);
+        force_anim_tween(&mut line.color, &tween);
+        force_anim_tween(&mut line.height, &tween);
+        force_anim_tween(&mut line.incline, &tween);
+        for note in line.notes.iter_mut() {
+            force_object_tween(&mut note.object, &tween);
+            force_anim_tween(&mut note.color, &tween);
+            force_anim_tween(&mut note.hit_fx_color, &tween);
+        }
+    }
+}
+
+/// 替换一个对象（判定线或按键）的位移 / 旋转 / 缩放 / 透明度全部动画的缓动。
+fn force_object_tween(object: &mut Object, tween: &std::rc::Rc<dyn crate::core::TweenFunction>) {
+    force_anim_tween(&mut object.alpha, tween);
+    force_anim_tween(&mut object.rotation, tween);
+    force_anim_tween(&mut object.scale.0, tween);
+    force_anim_tween(&mut object.scale.1, tween);
+    force_anim_tween(&mut object.translation.0, tween);
+    force_anim_tween(&mut object.translation.1, tween);
+}
+
+/// 替换一条动画上所有关键帧（含 `next` 嵌套事件链）的缓动。
+fn force_anim_tween<T: Tweenable>(anim: &mut Anim<T>, tween: &std::rc::Rc<dyn crate::core::TweenFunction>) {
+    for keyframe in anim.keyframes.iter_mut() {
+        keyframe.tween = std::rc::Rc::clone(tween);
+    }
+    if let Some(next) = anim.next.as_deref_mut() {
+        force_anim_tween(next, tween);
     }
 }
 
@@ -968,7 +1019,7 @@ mod tests {
         };
         let mut chart = crate::parse::parse_phigros(&text, crate::core::ChartExtra::default()).unwrap();
         let speed = 2.8;
-        let mods = Mods { steps: vec![Step::FixedSpeed(speed)], lane: None, hide: false };
+        let mods = Mods { steps: vec![Step::FixedSpeed(speed)], lane: None, hide: false, force_tween: false };
         chart.apply_chart_mods(&mods, 16. / 9., 200.);
 
         let mut checked = 0usize;

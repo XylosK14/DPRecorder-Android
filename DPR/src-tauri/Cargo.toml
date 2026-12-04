@@ -26,21 +26,20 @@ tauri-build = { version = "2", features = [] }
 serde_json = "1.0.138"
 toml = "0.7.3"
 serde = { version = "1.0.217", features = ["derive"] }
-tauri = { version = "2.9.4", features = [ "protocol-asset", "tray-icon"] }
+tauri = { version = "2.9.4", features = [ "protocol-asset"] }
 
 anyhow = { version = "1.0.95", features = ["backtrace"] }
-macroquad = { git = "https://github.com/2278535805/prpr-macroquad", default-features = false }
+macroquad = { git = "https://github.com/Mivik/prpr-macroquad", default-features = false }
 #dps = { git = "https://github.com/2278535805/DPS", package = "dps", default-features = false, features = ["log", "video"] }
 dps = { path = "../../DPS/dps", default-features = false, features = ["log", "video"] }
 
-sasa = { git = "https://github.com/2278535805/sasa" }
+sasa = { git = "https://github.com/Mivik/sasa" }
 tokio = { version = "1.45.0", features = ["process", "rt-multi-thread", "fs", "io-util"] }
 tracing = "0.1.37"
 tempfile = "3.16.0"
 chrono = "0.4.28"
 open = "5.3.2"
 fs4 = { version = "0.6.6", features = ["tokio-async"] }
-winapi = { version = "0.3", features = ["wincon", "consoleapi", "processenv", "winuser", "shellapi", "winreg"] }
 tauri-plugin-shell = "2.3.3"
 # 关掉 cookies 特性：它在 plugin setup 阶段就要往 app_cache_dir() 写 .cookies，
 # 一旦该目录不可写（受限/沙箱环境）整个 app 会在 tauri::Builder::build() 阶段直接 panic。
@@ -53,14 +52,26 @@ tauri-plugin-cli = "2.4.1"
 tauri-plugin-dialog = "2.4.2"
 zip = { version = "8.3.0", default-features = false, features = ["deflate-flate2"] }
 serde_yaml = "0.9.21"
-tauri-plugin-prevent-default = "2.0.0"
 ndarray = "0.16.1"
 humantime = "2.2.0"
 rand = "0.9.1"
-tauri-plugin-drag = "2.1.0"
 tauri-plugin-opener = "2"
 rustc-hash = "2.1.2"
 # sysinfo = "0.29.0"
+
+[target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3", features = ["wincon", "consoleapi", "processenv", "winuser", "shellapi", "winreg"] }
+tauri-plugin-prevent-default = "2.0.0"
+
+# 拖拽导入只有桌面有：CrabNebula 的实现基于各平台原生窗口拖拽，安卓上不适用。
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-drag = "2.1.0"
+
+[target.'cfg(target_os = "android")'.dependencies]
+# 手机上没有「拖放」：点一下调系统文件选择器，拿到的是 content:// URI，
+# 得用 JNI 走 ContentResolver 把流拷进自己的目录，后端才打得开。
+jni = "0.21"
+ndk-context = "0.1"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

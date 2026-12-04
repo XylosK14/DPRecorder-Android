@@ -36,7 +36,7 @@ hex = "0.4.3"
 image = "0.24"
 lru = "0.16.0"
 lyon = "*"
-macroquad = { git = "https://github.com/2278535805/prpr-macroquad", default-features = false }
+macroquad = { git = "https://github.com/Mivik/prpr-macroquad", default-features = false }
 md5 = "0.7"
 nalgebra = "*"
 once_cell = "*"
@@ -65,11 +65,11 @@ logos = "0.13.0"
 [target.'cfg(target_os = "android")'.dependencies]
 ndk-sys = "0.2"
 ndk-context = "0.1"
-sasa = { git = "https://github.com/2278535805/sasa", default-features = false, features = ["oboe"] }
+sasa = { git = "https://github.com/Mivik/sasa", default-features = false, features = ["oboe"] }
 openssl = { version = "*", features = ["vendored"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-sasa = { git = "https://github.com/2278535805/sasa" }
+sasa = { git = "https://github.com/Mivik/sasa" }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 objc = "*"

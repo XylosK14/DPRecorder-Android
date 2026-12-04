@@ -3,6 +3,10 @@
 
 dps::tl_file!("main" mtl);
 
+#[cfg(target_os = "android")]
+mod android_shims;
+#[cfg(target_os = "android")]
+mod uri_import;
 mod chart_config;
 mod common;
 mod dpe;
@@ -16,7 +20,7 @@ mod render;
 mod split;
 mod task;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use common::{
     appendant_dir, collect_chart_files, create_zip, ensure_dir, get_output_dir, get_presets_json_file,
     get_presets_toml_file, get_rpe_dir, remove_file_retry, respack_dir, save_presets, AppConfig,
@@ -44,6 +48,7 @@ use std::{
 };
 use task::{TaskQueue, TaskView};
 use tauri::{ipc::InvokeError, Manager, State, WindowEvent};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri_plugin_prevent_default::Flags;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt},
@@ -71,6 +76,32 @@ fn resolve_asset_dir(exe_dir: &Path) -> PathBuf {
         }
     }
     exe_dir.join("assets")
+}
+
+/// 安卓：`assets/` 编进了 .so（见 build.rs），首次启动落到「程序目录」下，
+/// 之后引擎、字体、音效和 asset 协议都按普通文件读，和桌面版走同一条路。
+#[cfg(target_os = "android")]
+mod embedded_assets {
+    include!(concat!(env!("OUT_DIR"), "/assets_embed.rs"));
+}
+
+#[cfg(target_os = "android")]
+fn materialize_assets(exe_dir: &Path) {
+    let root = exe_dir.join("assets");
+    if root.join(".complete").exists() {
+        return;
+    }
+    for (rel, bytes) in embedded_assets::ASSETS {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::write(&path, bytes).is_err() {
+            crate::console!(warn, "[资源] 写入失败 {}", path.display());
+        }
+    }
+    let _ = std::fs::write(root.join(".complete"), b"ok");
+    crate::console!("[资源] 已释放内置 assets 到 {}", root.display());
 }
 
 pub fn build_conf(headless: bool) -> macroquad::window::Conf {
@@ -104,7 +135,9 @@ async fn wrap_async<R>(f: impl Future<Output = Result<R>>) -> Result<R, InvokeEr
 }
 
 fn run_wrapped(f: impl Future<Output = Result<()>> + 'static, headless: bool) {
+    trace_cli("run_wrapped:start");
     macroquad::Window::from_config(build_conf(headless), async {
+        trace_cli("run_wrapped:future-start");
         if let Err(err) = f.await {
             error!("[进程] 执行失败：{}", common::error_chain(&err));
             exit_program(1);
@@ -244,8 +277,258 @@ fn copy_dir_if_absent(from: &Path, to: &Path) {
     }
 }
 
+/// 安卓的「无界面入口」：`render` / `preview` / `play` 这些角色由随包的 `libdprcli.so`
+/// 承担，它跑在纯命令行进程里（没有 Activity、没有 JNI 上下文），所以不能走 Tauri 那一套 ——
+/// 这里只把目录、内置资源与日志准备好，再照桌面版的分发逻辑走一遍。
+
+/// 安卓：渲染直接跑在主进程里。
+/// 子进程（exec 出来的 libdprcli.so）没有 Activity / Surface，
+/// 厂商 GPU 驱动在 `eglGetDisplay` 里会直接卡住不返回 —— 这是实测到的死点。
+/// 主进程本来就有可用的 EGL（WebView 在用），所以把渲染搬回来跑。
+pub mod inline_render {
+    use std::sync::Mutex;
+    use std::sync::OnceLock;
+
+    static PARAMS: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+    static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+    // 进程内渲染的控制标志：任务命令（取消 / 暂停 / 继续）直接写这里，
+    // 渲染引擎每帧检查，不再依赖子进程 stdin。
+    static CANCEL: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static PAUSE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// 用户请求取消当前渲染
+    pub fn request_cancel() {
+        CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// 暂停 / 继续切换
+    pub fn set_paused(paused: bool) {
+        PAUSE.store(paused, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn is_canceled() -> bool {
+        CANCEL.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    pub fn is_paused() -> bool {
+        PAUSE.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+    fn runtime() -> &'static tokio::runtime::Runtime {
+        RT.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("tokio runtime")
+        })
+    }
+
+    /// 在 miniquad 的线程里 poll 时临时切进我们的 tokio 运行时。
+    struct WithRuntime<F> {
+        inner: std::pin::Pin<Box<F>>,
+        handle: tokio::runtime::Handle,
+    }
+
+    impl<F: std::future::Future> std::future::Future for WithRuntime<F> {
+        type Output = F::Output;
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<F::Output> {
+            // 安全：只取出内部指针做 Pin 投影，不移动字段。
+            let this = unsafe { self.get_unchecked_mut() };
+            let _guard = this.handle.enter();
+            unsafe { this.inner.as_mut().poll(cx) }
+        }
+    }
+
+    fn CRC_FINISHED() {
+        FINISHED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn params_slot() -> &'static Mutex<Option<(String, String)>> {
+        PARAMS.get_or_init(|| Mutex::new(None))
+    }
+    fn error_slot() -> &'static Mutex<Option<String>> {
+        ERROR.get_or_init(|| Mutex::new(None))
+    }
+
+    /// 渲染参数（第一行 JSON）与输出路径（第二行 JSON），代替子进程的 stdin。
+    pub fn params_lines() -> Option<(String, String)> {
+        params_slot().lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn take_error() -> Option<String> {
+        error_slot().lock().ok().and_then(|mut g| g.take())
+    }
+
+    pub fn run(params: String, output: String) -> anyhow::Result<()> {
+        *error_slot().lock().unwrap() = None;
+        *params_slot().lock().unwrap() = Some((params, output));
+        // 复位上一次任务遗留的控制标志
+        CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
+        PAUSE.store(false, std::sync::atomic::Ordering::SeqCst);
+        // 资源（font.ttf、respack 等）不在 APK assets 里，是解到应用私有目录的；
+        // 让 miniquad 的 load_file 先按文件系统找（不给这个变量它只会去问 AssetManager）。
+        if std::env::var("DPR_ASSET_DIR").is_err() {
+            if let Some(dir) = crate::ASSET_PATH.get() {
+                std::env::set_var("DPR_ASSET_DIR", dir);
+            }
+        }
+        // `Window::from_config` 只是把事件循环甩到内部线程上就立刻返回，
+        // 所以这里必须自己等渲染真正跑完，不能提前把参数 / sink 收掉。
+        FINISHED.store(false, std::sync::atomic::Ordering::SeqCst);
+        // 引擎的异步文件读写全靠 tokio（spawn_blocking / spawn），而 miniquad 是在自己
+        // 的线程上 poll 这个 future 的，那里默认没有 tokio 上下文 —— 不注入就会卡死。
+        let rt = runtime();
+        macroquad::Window::from_config(crate::build_conf(true), WithRuntime {
+            inner: Box::pin(async {
+            if let Err(err) = crate::render::main(false).await {
+                let msg = crate::common::error_chain(&err);
+                crate::trace_cli(&format!("inline render error: {msg}"));
+                if let Ok(mut slot) = error_slot().lock() {
+                    *slot = Some(msg);
+                }
+            }
+            CRC_FINISHED();
+            }),
+            handle: rt.handle().clone(),
+        });
+        loop {
+            if FINISHED.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        crate::trace_cli("inline render loop ended");
+        crate::ipc::client::clear_sink();
+        *params_slot().lock().unwrap() = None;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "android")]
+pub fn run_cli() -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _guard = rt.enter();
+
+    common::export_native_lib_path();
+    install_cli_panic_hook();
+    trace_cli("begin");
+    let exe_dir = common::exe_dir().context("failed to locate app directory")?;
+    trace_cli(&format!("exe_dir={}", exe_dir.display()));
+    materialize_assets(&exe_dir);
+    trace_cli("assets-materialized");
+
+    CONFIG_DIR.set(ensure_dir(exe_dir.join("config"))).ok();
+    DATA_DIR.set(ensure_dir(exe_dir.clone())).ok();
+    for name in ["config", "respack", "appendant", "output", "tmp"] {
+        let dir = exe_dir.join(name);
+        if !dir.is_dir() {
+            let _ = std::fs::create_dir_all(&dir);
+        }
+    }
+    ASSET_PATH.set(resolve_asset_dir(&exe_dir)).ok();
+    // 让 miniquad 的 load_file 也能在独立子进程里找到资源（那里没有 AssetManager）
+    std::env::set_var("DPR_ASSET_DIR", &exe_dir);
+
+    let _config = common::read_config()?;
+    trace_cli("config-read");
+    common::set_console_log(true);
+
+    {
+        let root = exe_dir.join("tmp");
+        std::env::set_var("DPRECORDER_TEMP_DIR", &root);
+        let dir = root.join("DPR");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            std::env::set_var("TMP", &dir);
+            std::env::set_var("TEMP", &dir);
+        }
+    }
+    log::register();
+    trace_cli(&format!("argv={:?}", std::env::args().collect::<Vec<_>>()));
+
+    // 安卓没有窗口：预览 / 试玩也按离屏渲染跑（EGL pbuffer），不会去等 SurfaceChanged。
+    match std::env::args().nth(1).as_deref().unwrap_or_default() {
+        "render" => {
+            trace_cli("dispatch-render");
+            run_wrapped(render::main(false), true)
+        }
+        "play" => run_wrapped(preview::main(true, false, false), true),
+        "preview" | "-p" => run_wrapped(preview::main(true, false, true), true),
+        "tweakoffset" | "-t" => run_wrapped(preview::main(true, true, true), true),
+        "dpe-preview" => dpe::run(std::env::args().skip(2)),
+        other => bail!("unsupported android cli role: {other}"),
+    }
+    trace_cli("done");
+    exit_program(0);
+    Ok(())
+}
+
+/// 独立子进程闪退时 stderr 会被信号打断、什么都留不下，
+/// 所以把关键阶段追加写进外部私有目录里的 `render-trace.log`（用户用文件管理器就能看）。
+#[cfg(target_os = "android")]
+pub(crate) fn trace_cli(stage: &str) {
+    use std::io::Write;
+    // 子进程没有 JVM，拿不到外部目录；父进程 spawn 时把路径通过 DPR_EXTERNAL_DIR 传进来。
+    if let Ok(file) = std::env::var("DPR_TRACE_FILE") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+            let _ = writeln!(f, "[dpr] {stage}");
+        }
+        return;
+    }
+    let path = std::env::var("DPR_EXTERNAL_DIR")
+        .map(std::path::PathBuf::from)
+        .ok()
+        .or_else(crate::uri_import::external_root)
+        .or_else(common::exe_dir)
+        .map(|d| d.join("render-trace.log"))
+        .unwrap_or_else(|| std::path::PathBuf::from("/data/local/tmp/dpr-trace.log"));
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(
+            f,
+            "[{:?}] pid={} {}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            std::process::id(),
+            stage
+        );
+    }
+}
+
+#[cfg(target_os = "android")]
+fn install_cli_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        trace_cli(&format!("PANIC: {info}"));
+    }));
+}
+
+#[cfg(not(target_os = "android"))]
+fn trace_cli(_stage: &str) {}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() -> Result<()> {
+    // 安卓：带参数的进程是命令行角色（渲染 / 预览），不建 Tauri App。
+    #[cfg(target_os = "android")]
+    {
+        common::export_native_lib_path();
+        if std::env::args().len() > 1 {
+            return run_cli();
+        }
+    }
+
     common::init_console();
 
     // 文案只有简体中文：不让 `sys_locale` 挑（英文系统上会挑到 en-US，提示就成英文了）。
@@ -267,23 +550,28 @@ pub fn run() -> Result<()> {
         .unwrap();
     let _guard = rt.enter();
 
-    let app =
+    let builder =
         tauri::Builder::default()
             .plugin(tauri_plugin_os::init())
             .plugin(tauri_plugin_fs::init())
             .plugin(tauri_plugin_http::init())
             .plugin(tauri_plugin_shell::init())
             .plugin(tauri_plugin_dialog::init())
-            .plugin(tauri_plugin_drag::init())
-            .plugin(tauri_plugin_opener::init())
-            .plugin(
-                tauri_plugin_prevent_default::Builder::new()
-                    .with_flags(Flags::all().difference(
-                        Flags::FIND | Flags::RELOAD | Flags::FOCUS_MOVE | Flags::DEV_TOOLS,
-                    ))
-                    .build(),
-            )
-            .manage(TaskQueue::new())
+            .plugin(tauri_plugin_opener::init());
+
+    // 拖拽导入与「禁用 webview 默认菜单」都是桌面专属：安卓上没有窗口拖拽，也没有 WebView2。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = builder
+        .plugin(tauri_plugin_drag::init())
+        .plugin(
+            tauri_plugin_prevent_default::Builder::new()
+                .with_flags(Flags::all().difference(
+                    Flags::FIND | Flags::RELOAD | Flags::FOCUS_MOVE | Flags::DEV_TOOLS,
+                ))
+                .build(),
+        );
+
+    let builder = builder.manage(TaskQueue::new())
             .invoke_handler(tauri::generate_handler![
                 exit_program,
                 open_output_folder,
@@ -294,6 +582,7 @@ pub fn run() -> Result<()> {
                 preview_tweakoffset,
                 preview_play,
                 parse_chart,
+                import_uri,
                 read_chart_asset,
                 read_chart_config,
                 post_render,
@@ -371,12 +660,15 @@ pub fn run() -> Result<()> {
                 }
                 _ => {}
             })
-            .build(tauri::generate_context!())
-            .expect("error while running tauri application");
+            .build(tauri::generate_context!());
+    let app = builder.expect("error while running tauri application");
 
     let resolver = app.path();
-    let exe = std::env::current_exe()?;
-    let exe_dir = exe.parent().unwrap();
+    let exe_dir = common::exe_dir().context("failed to locate app directory")?;
+
+    // 安卓：内置的 assets 还没有落到磁盘上，先释放一份（桌面版源码里就有这个目录）。
+    #[cfg(target_os = "android")]
+    materialize_assets(&exe_dir);
 
     // 便携优先：**用户会直接看到的目录一律先放在程序所在文件夹**
     // ——`config/`（设置与预设）、`respack/`（资源包）、`output/`（渲染输出）、`tmp/`（临时
@@ -626,7 +918,15 @@ fn open_folder(path: &Path) -> Result<()> {
         bail!("not a directory: {}", path.display());
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "android")]
+    {
+        bail!(
+            "安卓上请用文件管理器打开：{}",
+            path.display()
+        )
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
     {
         return open::that_detached(path).map_err(|err| anyhow::anyhow!("{err}"));
     }
@@ -819,7 +1119,7 @@ fn open_output_folder() -> Result<(), InvokeError> {
 /// `msedge.exe` 进程数始终是 0）。所以它只能当兜底，绝不能放在 `cmd /c start` 前面 —— 放前面
 /// 时它那句「成功」会直接把后面的路全部吃掉，用户看到的就是「点了没反应」。
 #[tauri::command]
-fn open_external(url: String) -> Result<(), InvokeError> {
+fn open_external(app: tauri::AppHandle, url: String) -> Result<(), InvokeError> {
     (|| {
         let lower = url.to_ascii_lowercase();
         let allowed = lower.starts_with("http://")
@@ -836,8 +1136,20 @@ fn open_external(url: String) -> Result<(), InvokeError> {
         info!("[目录] 打开外部链接 {}", url);
         open_log(&format!("--- open_external url={url}"));
 
+        #[cfg(target_os = "android")]
+        {
+            // 安卓：`tauri-plugin-opener` 内部会转成 ACTION_VIEW Intent。
+            use tauri_plugin_opener::OpenerExt;
+            app.opener()
+                .open_url(url.clone(), None::<&str>)
+                .map_err(|err| anyhow::anyhow!("{err}"))?;
+            return Ok(());
+        }
+
+        #[cfg(target_os = "windows")]
         let mut fails: Vec<String> = Vec::new();
 
+        #[cfg(target_os = "windows")]
         match start_via_cmd(&url) {
             Ok(note) => {
                 open_log(&format!("cmd /c start: {note}"));
@@ -850,6 +1162,7 @@ fn open_external(url: String) -> Result<(), InvokeError> {
             }
         }
 
+        #[cfg(target_os = "windows")]
         match shell_execute(None, std::ffi::OsStr::new(&url), None) {
             Ok(()) => {
                 open_log("ShellExecuteExW: ok");
@@ -862,6 +1175,7 @@ fn open_external(url: String) -> Result<(), InvokeError> {
             }
         }
 
+        #[cfg(target_os = "windows")]
         match start_via_rundll32(&url) {
             Ok(note) => {
                 open_log(&format!("rundll32: {note}"));
@@ -874,8 +1188,13 @@ fn open_external(url: String) -> Result<(), InvokeError> {
             }
         }
 
-        open_log(&format!("all failed: {}", fails.join(" | ")));
-        bail!("failed to open {}: {}", url, fails.join(" | "))
+        #[cfg(target_os = "windows")]
+        {
+            open_log(&format!("all failed: {}", fails.join(" | ")));
+            bail!("failed to open {}: {}", url, fails.join(" | "))
+        }
+        #[cfg(not(target_os = "windows"))]
+        bail!("failed to open {}", url)
     })()
     .map_err(InvokeError::from_anyhow)
 }
@@ -926,6 +1245,7 @@ fn shell_execute(
 /// `cmd /c start "" <url>`：**主路**。cmd 有自己的消息泵，`start` 按系统关联唤起默认浏览器。
 /// 命令行照平时那样传参数即可（Rust 会把那个空串转义成 `""`，这条命令确实把请求送到了
 /// Edge，别改成 `raw_arg` 手拼——那是没验证过的写法）。
+#[cfg(target_os = "windows")]
 fn start_via_cmd(url: &str) -> anyhow::Result<String> {
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new("cmd");
@@ -939,6 +1259,7 @@ fn start_via_cmd(url: &str) -> anyhow::Result<String> {
 }
 
 /// `rundll32 url.dll,FileProtocolHandler <url>`：最老牌的「用系统默认程序打开」路子。
+#[cfg(target_os = "windows")]
 fn start_via_rundll32(url: &str) -> anyhow::Result<String> {
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new("rundll32");
@@ -1070,7 +1391,7 @@ async fn read_chart_asset(path: String, name: String) -> Result<tauri::ipc::Resp
 #[tauri::command]
 async fn dpe_preview(path: String, config: render::RenderConfig) -> Result<(), InvokeError> {
     wrap_async(async move {
-        let exe = std::env::current_exe()?;
+        let exe = crate::common::spawn_exe()?;
         let config = with_chart_config(config, Path::new(&path)).await?;
         // 把界面上的那份渲染配置整份交给预览进程：DPR 自己的预览也是这么给的
         // （`preview_chart` 把 RenderParams 写进子进程 stdin），这样两边的画面一模一样。
@@ -1124,9 +1445,35 @@ async fn with_chart_config(
 }
 
 #[tauri::command]
-async fn preview_chart(params: RenderParams) -> Result<(), InvokeError> {
+async fn preview_chart(params: RenderParams, app: tauri::AppHandle) -> Result<(), InvokeError> {
+    // 安卓：预览窗口就是 macroquad 的 GL 窗口，主进程内没有可用的可见 Surface，
+    // 改成「用渲染管线生成一段预览视频，再交给系统播放器打开」。
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        return wrap_async(async move {
+            let out = crate::uri_import::external_root()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("tmp")
+                .join("preview.mp4");
+            if let Some(parent) = out.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let params_json = serde_json::to_string(&params)?;
+            let out_json = serde_json::to_string(&out)?;
+            tokio::task::spawn_blocking(move || crate::inline_render::run(params_json, out_json))
+                .await??;
+            app.opener()
+                .open_path(out.display().to_string(), None::<&str>)
+                .map_err(|err| anyhow::anyhow!("{err}"))?;
+            Ok(())
+        })
+        .await;
+    }
+
+    #[allow(unreachable_code)]
     wrap_async(async move {
-        let mut child = cmd_hidden(std::env::current_exe()?)
+        let mut child = cmd_hidden(crate::common::spawn_exe()?)
             .arg("preview")
             .stdin(Stdio::piped())
             .stdout(Stdio::inherit())
@@ -1146,7 +1493,7 @@ async fn preview_chart(params: RenderParams) -> Result<(), InvokeError> {
 #[tauri::command]
 async fn preview_tweakoffset(params: RenderParams) -> Result<Option<f32>, InvokeError> {
     wrap_async(async move {
-        let mut child = cmd_hidden(std::env::current_exe()?)
+        let mut child = cmd_hidden(crate::common::spawn_exe()?)
             .arg("tweakoffset")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1185,6 +1532,17 @@ async fn preview_tweakoffset(params: RenderParams) -> Result<Option<f32>, Invoke
 
 #[tauri::command]
 async fn preview_play(mut params: RenderParams) -> Result<(), InvokeError> {
+    // 试玩是交互式的 macroquad 窗口（要实时输入、要可见 Surface），安卓主进程里没有窗口可画。
+    // 直接给个明确提示，别让用户点完什么反应都没有。
+    #[cfg(target_os = "android")]
+    {
+        let _ = &mut params;
+        return Err(InvokeError::from_anyhow(anyhow!(
+            "安卓上暂不支持交互试玩，请用「预览」查看画面"
+        )));
+    }
+
+    #[allow(unreachable_code)]
     // 同 `post_render`：试玩窗口也跟着设置页的「高性能模式」走（勾了就用独显玩）。
     if let Ok(app) = common::read_config() {
         params.config.high_performance = app.high_performance;
@@ -1237,7 +1595,7 @@ async fn preview_play(mut params: RenderParams) -> Result<(), InvokeError> {
 /// `split` 是 `(角色, 端口)`：分屏时两个子进程靠这两个环境变量认出自己的角色，
 /// 主进程监听端口发播放时刻，副进程连上去跟时刻（见 `split` 模块）。
 async fn spawn_play_child(params: &RenderParams, split: Option<(&str, u16)>) -> Result<()> {
-    let mut command = cmd_hidden(std::env::current_exe()?);
+    let mut command = cmd_hidden(crate::common::spawn_exe()?);
     command
         .arg("play")
         .stdin(Stdio::piped())
@@ -1837,6 +2195,23 @@ mod tests {
 /// 程序（exe）所在文件夹的绝对路径 —— 设置页把「自定义输出目录 / 预设配置文件路径」显示成
 /// 相对写法（`.\output`、`.\config\presets.toml`）时拿它当基准。
 /// 悬停提示里给的仍是完整路径，所以这个基准只影响显示，不影响任何读写。
+/// 安卓：把系统文件选择器给回来的 `content://` URI 拷成真实文件（桌面直接原样返回）。
+#[tauri::command]
+async fn import_uri(uri: String) -> Result<String, InvokeError> {
+    #[cfg(target_os = "android")]
+    {
+        let path = uri_import::import_uri(&uri).map_err(InvokeError::from_anyhow)?;
+        return Ok(path.display().to_string());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = uri;
+        Err(InvokeError::from_anyhow(anyhow::anyhow!(
+            "import_uri 只在安卓上有用"
+        )))
+    }
+}
+
 /// 开发时它是 `target\debug`，打包后就是安装目录 —— `output/` 与 `config/` 都住在那里。
 #[tauri::command]
 fn get_app_dir() -> Result<String, InvokeError> {

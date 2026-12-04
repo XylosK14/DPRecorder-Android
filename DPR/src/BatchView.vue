@@ -26,6 +26,7 @@ import { useStorage } from '@vueuse/core';
 import { useI18n } from 'vue-i18n';
 
 import { invoke } from '@tauri-apps/api/core';
+import { pickChartPath } from './pick';
 
 import { toastError, toast } from './common';
 import { formatLvlInText } from './lvl';
@@ -241,6 +242,18 @@ listen('tauri://drag-drop', async (event) => {
   await loadCharts(files);
   files = [];
 }).then((unlisten) => dropUnlisteners.push(unlisten));
+
+/** 手机上没有拖放：点空列表就弹系统文件选择器，选完走和拖入完全一样的 loadCharts。 */
+async function pickCharts() {
+  if (loadingParsingChart.value) return;
+  try {
+    const path = await pickChartPath();
+    if (!path) return;
+    await loadCharts([path]);
+  } catch (e) {
+    if (e) toastError(e);
+  }
+}
 
 async function buildParams(chart: RenderChart) {
   // 校验不过就返回 null，调用方（postRender / previewChart）会直接放弃。
@@ -577,7 +590,7 @@ onUnmounted(() => {
   <div class="batch-view" :class="{ 'batch-view--list': listOnly }">
     <!-- 谱面列表：卡片高度随展开变化，所以不用 v-virtual-scroll，整列自己滚 -->
     <div class="batch-view__list">
-      <div v-if="charts.length === 0" class="batch-view__empty">
+      <div v-if="charts.length === 0" class="batch-view__empty" style="cursor: pointer" @click="pickCharts">
         <p class="batch-view__empty-title">{{ t('choose.can-also-drop') }}</p>
       </div>
       <div v-else-if="filteredCharts.length === 0" class="batch-view__empty">

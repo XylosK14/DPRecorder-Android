@@ -330,6 +330,8 @@ const CHART = {
   },
   // 「隐藏按键」：没有齿轮、也不参与落地顺序（dps 里永远最后一步）。
   chartModHide: { widget: 'checkbox' },
+  // 「24 缓动」：只换补间函数，不参与互斥与落地顺序。
+  chartModForceTween: { widget: 'checkbox' },
   // 「游玩分屏」：只影响试玩入口（开两个窗口），面板开关放在「谱面修改」分区开头。
   playSplitView: { widget: 'checkbox' },
   forceAspectRatio: { widget: 'checkbox' },

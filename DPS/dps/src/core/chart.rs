@@ -174,6 +174,10 @@ impl Chart {
         if mods.hide {
             super::chart_mod::hide_notes(&mut self.lines);
         }
+        // 24 缓动放在所有步骤之后：前面各步新建的关键帧也一起换掉
+        if mods.force_tween {
+            super::chart_mod::force_tween(&mut self.lines);
+        }
         super::chart_mod::finish(&mut self.lines);
     }
 

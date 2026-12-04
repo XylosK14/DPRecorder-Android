@@ -46,6 +46,7 @@ import CfgField from './components/CfgField.vue';
 
 import moment from 'moment';
 import * as dialog from "@tauri-apps/plugin-dialog"
+import { pickChartPath } from './pick'
 
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { StorageSerializers, useStorage } from '@vueuse/core';
@@ -154,6 +155,13 @@ async function applyChartAspectRatio() {
   configView.value?.applyAspectRatio();
 }
 
+function clearChart() {
+  chartInfo.value = undefined;
+  chartPath.value = '';
+  aspectRatioApplied.value = false;
+  loadingParsingChart.value = false;
+}
+
 async function loadChart(file: string, info?: ChartInfo, config?: RenderConfig) {
   try {
     loadingParsingChart.value = true;
@@ -236,6 +244,16 @@ onBeforeUnmount(() => {
   clearTimeout(chartRowTimer);
   saveChartRow();
 });
+
+/** 手机上没有拖放：点一下当前位置就弹系统文件选择器，选完走和拖入完全一样的 loadChart。 */
+async function pickChart() {
+  try {
+    const path = await pickChartPath();
+    if (path) await loadChart(path);
+  } catch (e) {
+    if (e) toastError(e);
+  }
+}
 
 const fileHovering = ref(false);
 
@@ -472,10 +490,16 @@ async function moveNext() {
   // 只有一步: 校验谱面信息与渲染参数, 提交成功后弹个绿色提示(进度/结果在「任务」页看)
   if (!chartInfo.value) return; // 与"渲染"按钮的禁用条件保持一致
   loadingNext.value = true;
-  if (await postRender()) {
-    toast(t('render-started'), 'success');
+  try {
+    if (await postRender()) {
+      toast(t('render-started'), 'success');
+    }
+  } catch (e) {
+    // 出错时必须把 loading 复位，否则按钮会一直停在加载态（界面上就是「按钮没字」）
+    toast(String(e), 'error');
+  } finally {
+    loadingNext.value = false;
   }
-  loadingNext.value = false;
 }
 
 const chartInQuery = router.currentRoute.value.query.chart;
@@ -678,7 +702,7 @@ watch(() => chartInfo.value?.tags ?? [], (newVal, oldVal) => {
            横幅 = 曲绘背景 + 曲名/难度/定数/谱师; 未导入谱面时横幅自己显示拖放提示 -->
       <ConfigView ref="configView" :has-chart="!!chartInfo" :show-drop-hint="true" style="--config-scroll-max-height: none" @state="onConfigState" @chart-info="onChartInfoSlots">
           <template #chart-head>
-            <ChartHero :info="chartInfo" :path="chartPath"></ChartHero>
+            <ChartHero :info="chartInfo" :path="chartPath" @pick="pickChart" @clear="clearChart"></ChartHero>
           </template>
           <template #chart-info>
             <v-form ref="form" validateOn="eager" v-if="chartInfo">
@@ -773,9 +797,7 @@ watch(() => chartInfo.value?.tags ?? [], (newVal, oldVal) => {
     <div class="render-view__actions">
       <v-btn :loading="loadingTweakoffset" :disabled="!chartInfo" variant="text" @click="previewTweakoffset">{{ t('tweakoffset') }}</v-btn>
       <v-spacer />
-      <!-- 「游玩」默认关闭, 在「设置」里打开才显示 -->
-      <v-btn v-if="appConfig.enablePlayButton" :loading="loadingPlay" :disabled="!chartInfo" variant="tonal" @click="previewPlay" class="gradient-primary">{{ t('play') }}</v-btn>
-      <v-btn :loading="loadingPreview" :disabled="!chartInfo" variant="tonal" @click="previewChart" class="gradient-primary">{{ t('preview') }}</v-btn>
+      <!-- 安卓版只保留「渲染」：预览/游玩依赖可见的 GL 窗口，主进程内跑不出来 -->
       <v-btn :loading="loadingNext" variant="tonal" :disabled="!chartInfo" @click="moveNext" class="gradient-primary">{{ t('render') }}</v-btn>
     </div>
 
@@ -877,9 +899,33 @@ watch(() => chartInfo.value?.tags ?? [], (newVal, oldVal) => {
   display: flex;
   flex: none;
   align-items: center;
+  flex-wrap: wrap;
   gap: var(--phi-space-2);
   padding: var(--phi-space-2) var(--phi-space-6);
   border-top: 0.5px solid var(--phi-border-l3);
+}
+
+/* 按钮文字必须可见：此前缩放画布把按钮压扁后，Vuetify 的 tonal 变体在深色底上
+   文字与背景同色，看起来就是三个空方块。这里把尺寸和文字色都写死。 */
+.render-view__actions .v-btn {
+  min-width: 84px;
+  height: 40px;
+  font-size: 14px;
+  letter-spacing: 0;
+  text-transform: none;
+  opacity: 1 !important;
+}
+
+.render-view__actions .v-btn .v-btn__content,
+.render-view__actions .v-btn :deep(.v-btn__content) {
+  color: inherit !important;
+  opacity: 1 !important;
+  visibility: visible !important;
+  white-space: nowrap;
+}
+
+.render-view__actions .v-btn:disabled .v-btn__content {
+  color: var(--phi-label-secondary) !important;
 }
 
 .v-text-field :deep(.v-field--focused) {
