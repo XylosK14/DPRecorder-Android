@@ -12,6 +12,10 @@ use nalgebra::Rotation2;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 
+/// 判定线可以绑定的 UI 元素（谱面的 `attachUI`）。
+///
+/// `Dif` 是官方 RPE 的叫法；rpe-next 的列表里没有 `Dif`，右下角那一格叫 `Level`，
+/// 画的是完整难度文本（`META.level`，如 "IN Lv.16"），位置与 `Dif` 是同一格。
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 #[repr(u8)]
@@ -23,6 +27,7 @@ pub enum UIElement {
     Bar = 5,
     Name = 6,
     Dif = 7,
+    Level = 8,
 }
 
 impl UIElement {
@@ -35,6 +40,7 @@ impl UIElement {
             5 => Self::Bar,
             6 => Self::Name,
             7 => Self::Dif,
+            8 => Self::Level,
             _ => return None,
         })
     }
@@ -170,6 +176,10 @@ pub struct JudgeLine {
     pub rotate_with_parent: bool,
     pub z_index: i32,
     pub show_below: bool,
+    /// 判定线的半长（世界坐标，画出来是 `[-length, length]` 这一段）。
+    /// `None` 用全局的 `res.info.line_length`；目前只有本程序自己扩展的 PEC 命令 `cl` 会写它
+    /// （平面 Ring 的三根竖判定线要用它画满屏幕）。
+    pub length: Option<f32>,
     pub attach_ui: Option<UIElement>,
 
     pub cache: JudgeLineCache,
@@ -226,6 +236,17 @@ impl JudgeLine {
                 crate::core::water::update(note, res, &tr, &mut ctrl_obj, line_height);
             }
         }
+        // 「谱面进岩浆」：同样的理由每帧补一遍 —— 普通按键第一次 `note.update` 之后就离开
+        // `update_order` 了，不补的话只有长条会被烧。`lava.last == res.time` 表示这一帧上面
+        // 那圈已经更新过它。
+        if res.config.lava_fall {
+            for note in self.notes.iter_mut() {
+                if note.lava.last == res.time {
+                    continue;
+                }
+                crate::core::lava::update(note, res, &tr, &mut ctrl_obj, line_height);
+            }
+        }
         drop(ctrl_obj);
         match &mut self.kind {
             JudgeLineKind::Text(anim) => {
@@ -258,16 +279,17 @@ impl JudgeLine {
         };
         let not_judge = |index: usize| {
             let note = &self.notes[index];
-            // 「屏幕进水」：溺水死亡动画播放期间（`water_death > 0`）不能被当成「可以跳过」
+            // 「屏幕进水」/「谱面进岩浆」：死亡动画播放期间（`death > 0`）不能被当成「可以跳过」
             // 而移出渲染列表 —— 否则普通按键（Click / Drag / Flick）的常红 + 倾斜 + 淡出
             // 只会闪一帧就没了（这个游标一推进，`Line::render` 的循环就再也扫不到它）。
-            if note.water.death > 0. {
+            let (death, death_total) = note.danger_death();
+            if death > 0. {
                 return false;
             }
-            if note.water.death_total > 0. {
-                // 「屏幕进水」：溺水死亡的动画已经播完 ⇒ 直接移出渲染列表。否则长条要一直画到
-                // 自己的 `end_time`（原版「判定后长条淡化」那条路），屏幕上会留一根发白的半透明
-                // 长条（去掉长条死亡后的淡色效果）。`Note::dead()` 同一帧也会把它从
+            if death_total > 0. {
+                // 「屏幕进水」/「谱面进岩浆」：死亡的动画已经播完 ⇒ 直接移出渲染列表。否则长条要
+                // 一直画到自己的 `end_time`（原版「判定后长条淡化」那条路），屏幕上会留一根发白的
+                // 半透明长条（去掉长条死亡后的淡色效果）。`Note::dead()` 同一帧也会把它从
                 // `update_order` 里拿掉。
                 return true;
             }
@@ -391,6 +413,8 @@ impl JudgeLine {
                             let global_default_color = Self::hex_to_color(hex_str, res.judge_line_color);
                             // 旧版本UI：判定线强制为白色
                             let mut color = color.unwrap_or(global_default_color);
+                            // 「判定线不透明度」：整体再乘一次，1 = 皮肤原样。
+                            color.a = color.a * res.config.line_alpha.clamp(0., 1.);
                             color.a = parse_alpha(
                                 color.a * alpha.max(0.0),
                                 if res.info.fold_animation { 1.0 } else { res.alpha },
@@ -400,17 +424,25 @@ impl JudgeLine {
                             if color.a == 0.0 {
                                 return;
                             }
+                            let half = self.length.unwrap_or(res.info.line_length);
                             let len = if settings.line_reference_y_axis {
-                                res.info.line_length / res.aspect_ratio
+                                half / res.aspect_ratio
                             } else {
-                                res.info.line_length
+                                half
                             };
-                            let thickness = if settings.line_reference_y_axis {
+                            // 「判定线粗细倍率」乘在皮肤自带的粗细上（0 = 不画线身）
+                            let thickness = (if settings.line_reference_y_axis {
                                 0.0150 / res.aspect_ratio
                             } else {
                                 0.0100
-                            };
-                            draw_line(-len, 0., len, 0., thickness, color);
+                            }) * res.config.line_thickness_scale.max(0.);
+                            // 「噪域判定线」：本体改由噪域那一趟画（与「噪域按键」同一条通路），
+                            // 这里只把矩形推过去，不再画直线。
+                            if res.config.noise_line {
+                                push_line_noise_quad(res, len, thickness, color);
+                            } else {
+                                draw_line(-len, 0., len, 0., thickness, color);
+                            }
                         }
                     }
                     JudgeLineKind::Texture(texture, _) => {
@@ -554,20 +586,17 @@ impl JudgeLine {
             }
             let mut line_set_debug_alpha = false;
             if alpha < 0.0 {
-                // `w == 0` 就是 `-1 < alpha < 0`：谱面转换器把「这条判定线全透明」写成
-                // `-1.7881394e-08` 这类浮点误差值时落在这里。官方语义只是**线自己不可见**，
-                // 线上的音符照常显示；所以这种情况不能按下面的 PE 负 alpha 扩展整条跳过
-                //（参考实现 Phira 在这里直接 `return`，会把整条线的音符一起吞掉，
-                //  `心の記憶` 的 HD 谱面就是这么被吞光的）。
+                // 转换器可能把全透明写成微小负数。RPE 的 -1 归一化后约为 -0.00392，
+                // 应触发整条线的音符隐藏；PEC 仍按负透明度的整数部分解释扩展指令。
                 let w = (-alpha).floor() as u32;
-                if w != 0 {
-                    if !settings.pe_alpha_extension {
-                        if res.config.chart_debug_note > 0. {
-                            line_set_debug_alpha = true;
-                        } else {
+                if !settings.pe_alpha_extension {
+                    if res.config.hide_notes_on_negative_line_alpha && alpha < -1e-6 {
+                        if res.config.chart_debug_note <= 0. {
                             return;
                         }
+                        line_set_debug_alpha = true;
                     }
+                } else if w != 0 {
                     match w {
                         1 => {
                             if res.config.chart_debug_note > 0. {
@@ -621,7 +650,7 @@ impl JudgeLine {
                             NoteKind::Hold { end_time, .. } => res.time <= end_time,
                             _ => false,
                         };
-                        if matches!(note.judge, JudgeStatus::Judged) && !hold_running && note.water.death <= 0. {
+                        if matches!(note.judge, JudgeStatus::Judged) && !hold_running && note.danger_death().0 <= 0. {
                             note.render_force_linger(res, &mut config);
                             continue;
                         }
@@ -672,7 +701,7 @@ impl JudgeLine {
                                 NoteKind::Hold { end_time, .. } => res.time <= end_time,
                                 _ => false,
                             };
-                            if matches!(note.judge, JudgeStatus::Judged) && !hold_running && note.water.death <= 0. {
+                            if matches!(note.judge, JudgeStatus::Judged) && !hold_running && note.danger_death().0 <= 0. {
                                 note.render_force_linger(res, &mut config);
                                 continue;
                             }
@@ -830,15 +859,44 @@ impl JudgeLine {
                         } else {
                             Color::new(1., 1., 1., parse_alpha(alpha, res.alpha, 0.15, res.config.chart_debug_line > 0.))
                         };
-                        ui.text(debug_text)
-                        .pos(0., -res.config.chart_debug_line * 0.1)
-                        .anchor(0.5, 1.)
-                        .size(res.config.chart_debug_line)
-                        .color(color)
-                        .draw();
+                        if !debug_text.is_empty() {
+                            res.line_debug_labels.push(super::resource::LineDebugLabel {
+                                text: debug_text,
+                                model: *res.model_stack.last().unwrap(),
+                                size: res.config.chart_debug_line,
+                                color,
+                            });
+                        }
                     });
                 });
             }
         });
     }
+}
+
+/// 「噪域判定线」：把判定线本体那块矩形（音符局部坐标）过一遍模型栈，交给噪域那一层当方块画。
+///
+/// 局部坐标与 `draw_line` 一致（横向 ±`len`、纵向 ±`thickness / 2`），`world_to_screen`
+/// 用的是当前模型栈，所以位置 / 旋转 / 缩放 / 判定线变换全都和判定线本体严格一致。
+/// `color` 就是这条判定线本来要画的颜色（含淡入淡出的 alpha）：染色开关打开时噪域方块
+/// 直接用它，于是每条判定线那块噪域与判定线同色。
+fn push_line_noise_quad(res: &Resource, len: f32, thickness: f32, color: Color) {
+    // 判定线长度可以是负的（`draw_line` 画的是同一个矩形），取绝对值即可。
+    let half_x = len.abs();
+    if !(half_x > 0.) || !(thickness > 0.) {
+        return;
+    }
+    let half_y = thickness * 0.5;
+    let p = [
+        Point::new(-half_x, -half_y),
+        Point::new(half_x, -half_y),
+        Point::new(half_x, half_y),
+        Point::new(-half_x, half_y),
+    ];
+    let p = p.map(|it| res.world_to_screen(it));
+    res.line_noise_quads.borrow_mut().push((
+        [[p[0].x, p[0].y], [p[1].x, p[1].y], [p[2].x, p[2].y], [p[3].x, p[3].y]],
+        color.a.clamp(0., 1.),
+        [color.r, color.g, color.b],
+    ));
 }

@@ -140,7 +140,6 @@ struct Displace<'a> {
     enabled_compose: &'a [u8],
     point_aux: &'a [[u8; 3]],
     color_grid: (&'a [u8], &'a [u8]),
-    colored: bool,
 }
 
 impl Displace<'_> {
@@ -199,6 +198,7 @@ impl Displace<'_> {
 impl Masks {
     /// `width` / `height` 是**屏幕**尺寸：内部先按 `self.cell` 像素降采样（上游是固定的
     /// 1/8，即原生相机的降采样比），再横向 2× 上采样成 effect RT 尺寸（`bw*2 x bh*2`）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn render_displaced(&mut self, width: usize, height: usize, aspect: f32, zones: &[Zone], time: f32) {
         // 单切片入口（测试 / 调试用）：按老语义把合成块筛出来。
         // 生产调用点走 `render_displaced_covers`，自己就把两者分开了，不会每帧多两次分配。
@@ -393,7 +393,6 @@ impl Masks {
             enabled_compose: &self.enabled_compose,
             point_aux: &self.point_aux,
             color_grid: (&self.color_grid[0], &self.color_grid[1]),
-            colored: self.colored,
         };
         // 逐**源像素行**并行：一个源像素铺成两行输出，`rgba` / `aux_rgba` / 两张颜色平面 /
         // `active` 位图的那两行都只由这一行写，所以各线程碰的是互不相交的区间，
@@ -526,6 +525,14 @@ impl Masks {
             // 之后逐像素结果完全相同，但省掉每格两次浮点除法 / 一次 `round`。
             let add = unorm(opacity);
             let add_green = unorm(0.1 * z.opacity);
+            // ready 一层的强度再乘一遍闪烁系数：rpe-next 的 ready 期按 `(1 + cos(φ·6π)) / 2`
+            // 闪三次，`ready_mix == 1` 的原生噪域则与原来逐字节相同。
+            let ready_add = if z.ready_mix >= 1. { add } else { unorm(opacity * z.ready_mix) };
+            let ready_add_green = if z.ready_mix >= 1. {
+                add_green
+            } else {
+                unorm(0.1 * z.opacity * z.ready_mix)
+            };
             let ready_layer = 4 + usize::from(z.invert);
             let ready = z.ready;
             let green = z.invert && !z.active;
@@ -562,9 +569,9 @@ impl Masks {
                     }
                     if ready {
                         let cell = &mut layers[ready_layer];
-                        cell[i] = cell[i].saturating_add(add);
+                        cell[i] = cell[i].saturating_add(ready_add);
                         if ready_green_on {
-                            ready_green[i] = ready_green[i].saturating_add(add_green);
+                            ready_green[i] = ready_green[i].saturating_add(ready_add_green);
                         }
                     }
                 }
@@ -884,7 +891,7 @@ fn noise(uv: [f32; 2]) -> f32 {
 }
 
 /// 按行求旋转矩形覆盖的 x 半开区间（`write(y, first, last)`）。
-fn raster_rows(width: usize, height: usize, aspect: f32, zone: &Zone, mut write: impl FnMut(usize, usize, usize)) {
+pub(in crate::core::block_area) fn raster_rows(width: usize, height: usize, aspect: f32, zone: &Zone, mut write: impl FnMut(usize, usize, usize)) {
     if zone.half.x <= 0. || zone.half.y <= 0. {
         return;
     }
@@ -968,11 +975,13 @@ mod tests {
             invert,
             active: true,
             ready: false,
+            ready_mix: 1.,
             before_enable: false,
             opacity: 1.,
             index: 0,
             judge_cover: 0,
             color: None,
+            material: None,
         }
     }
 

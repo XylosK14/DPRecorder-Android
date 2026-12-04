@@ -289,14 +289,26 @@ fn inset_local(size: f32, inset_world: f32) -> f32 {
 ///
 /// `next` 是 rpe-next v220 噪域（见 [`super::next`]），它自己那套 beat / 画布单位判定
 /// 已经解算成同一空间的矩形，所以这里只需在原生结果上再或一次。
-pub fn block_touch_blocked(areas: &[BlockArea], next: &[NextArea], p: Vector, t: f64, aspect: f32) -> bool {
+///
+/// `single_inversion` 见 [`super::next::blocked`]：v230 的层模型只认「恰好一次反转」。
+///
+/// `swap` 是「激活性对调」：生效时段与画面显隐一起换，判定也跟着换到新的生效时段上。
+pub fn block_touch_blocked(
+    areas: &[BlockArea],
+    next: &[NextArea],
+    p: Vector,
+    t: f64,
+    aspect: f32,
+    single_inversion: bool,
+    swap: bool,
+) -> bool {
     let inset = touch_inset_world(aspect);
     let mut orig_non = false;
     let mut orig_sub = 0u32;
     let mut ins_non = false;
     let mut ins_sub = 0u32;
     for b in areas {
-        if b.phase(t) != BlockPhase::Active {
+        if !b.is_active(t, swap) {
             continue;
         }
         if b.contains(p, t, aspect, 0.) {
@@ -315,10 +327,10 @@ pub fn block_touch_blocked(areas: &[BlockArea], next: &[NextArea], p: Vector, t:
         }
     }
     let native = (orig_non as u32) != (orig_sub & 1) && (ins_non as u32) != (ins_sub & 1);
-    native || super::next::blocked(next, p, t, aspect)
+    native || super::next::blocked(next, p, t, aspect, single_inversion)
 }
 
-mod mask;
+pub(super) mod mask;
 mod shader;
 mod touch;
 
@@ -360,11 +372,31 @@ pub fn render_all(
     touches: &[(u64, Vector)],
 ) {
     let aspect = res.aspect_ratio;
-    let mut zones = collect(underlay, time, aspect, reuse);
-    zones.extend(collect(blocks, time, aspect, reuse));
+    let swap = res.config.block_area_swap_activation;
+    let mut zones = collect(underlay, time, aspect, reuse, swap);
+    zones.extend(collect(blocks, time, aspect, reuse, swap));
     // rpe-next 的块必须并进同一趟：早退条件只看 `zones`，单独渲染会让「只有 rpe-next 噪域的
     // 谱面」整层画不出来。
     zones.extend(super::next::zones(next, time, aspect));
+    // 「噪域按键」：这一帧按键推的矩形当成**真方块**并进来（与「反向强制定位」同一条通路：
+    // `judge_cover = 0` ⇒ 照常进层、照常被绘制）。不勾时也要清空，免得没画出来的那几帧越攒越多。
+    //
+    // 「按键染色」：勾了就把这批方块染成**各自那颗按键的颜色**（按键本来要画的颜色，含谱面
+    // 单独指定的颜色），没勾就保持噪域原本的红色 —— 传 `false` 走原生那条便宜路径。
+    if res.config.noise_note {
+        let quads = std::mem::take(&mut *res.note_noise_quads.borrow_mut());
+        push_noise_zones(&quads, &mut zones, res.config.noise_note_tint);
+    } else {
+        res.note_noise_quads.borrow_mut().clear();
+    }
+    // 「噪域判定线」：同上，矩形来自 `JudgeLine::render`；「判定线染色」同理，取各自那条
+    // 判定线的颜色（判定线在谱面里单独指定颜色时就是那个颜色）。
+    if res.config.noise_line {
+        let quads = std::mem::take(&mut *res.line_noise_quads.borrow_mut());
+        push_noise_zones(&quads, &mut zones, res.config.noise_line_tint);
+    } else {
+        res.line_noise_quads.borrow_mut().clear();
+    }
     // 「反向强制定位」：上游（`Chart::render_block_area`）此时不铺全屏噪域；屏幕上唯一该出现
     // 噪域的地方就是每个按键周围那圈矩形，于是把它们当成**真方块**
     // 推进 `zones`（`judge_cover = 0` ⇒ 照常进层、照常被绘制；编号取 `usize::MAX` ⇒ 不印号）。
@@ -387,12 +419,24 @@ pub fn render_all(
         return;
     }
     set_simplified(simplified);
-    // 谱面开了水平镜像时，方块也要跟着镜像。掩码栅格化与 `fieldUV` 都按 chart 空间算，
-    // 所以把镜像折进 zone（x -> -x、angle -> -angle），而不是去翻场。
-    if flip_x {
+    // 谱面开了镜像时，方块也要跟着镜像。掩码栅格化与 `fieldUV` 都按 chart 空间算，
+    // 所以把镜像折进 zone，而不是去翻场：先按 flip_x / flip_chart 翻（`diag(fx, -fy)`），
+    // 再叠加「镜像角度」。噪域层 y 向上，与谱面模型（y 向下）差一次 y 翻转，
+    // 同一个镜面在这里是 `A(-θ)`；矩形对 180° 旋转对称，角度由镜像后的方向反解即可。
+    let flip_y = res.config.flip_chart;
+    let mirror = res.mirror_angle();
+    if flip_x || flip_y || mirror.is_some() {
+        let fx = if flip_x { -1. } else { 1. };
+        let fy = if flip_y { -1. } else { 1. };
         for z in &mut zones {
-            z.center.x = -z.center.x;
-            z.angle = -z.angle;
+            let mut center = Vector::new(fx * z.center.x, fy * z.center.y);
+            let mut dir = Vector::new(fx * z.angle.cos(), fy * z.angle.sin());
+            if let Some(angle) = mirror {
+                center = Resource::mirror_vector(-angle, center);
+                dir = Resource::mirror_vector(-angle, dir);
+            }
+            z.center = center;
+            z.angle = dir.y.atan2(dir.x);
         }
     }
     // 「强制定位」：这一帧每个按键周围的长方形同样变成**合成块**（覆盖度写满 1.0），
@@ -417,6 +461,7 @@ pub fn render_all(
             res.config.simplified_block_area_text_color,
             res.config.simplified_block_area_text_pale_color,
             res.block_area_chart_scale,
+            flip_y,
         );
     }
 }
@@ -437,42 +482,70 @@ fn push_force_zones(quads: &[([[f32; 2]; 4], f32)], zones: &mut Vec<Zone>) {
     push_quad_zones(quads, zones, false)
 }
 
-/// 把四个角点反解成中心 / 半尺寸 / 旋转角（角点来自 `Note::draw_force_position_hole`
-/// 与 `Note::draw_judge_range`，过完模型栈、已经是 chart 坐标）。`cover = true` 得到只往
-/// 掩码覆盖度位图里打点的合成块（挖洞用），`false` 得到普通噪域方块（反向强制定位用）。
+/// 「噪域按键」「噪域判定线」：同样把矩形折成**会画出来的**方块，但每个方块可以带上
+/// 它自己那颗按键 / 那条判定线的颜色。
+///
+/// 颜色只在 `tint`（「按键染色」「判定线染色」）打开时才写进 `Zone::color`：不染色时
+/// 留 `None`（= 噪域原本的红色），走最便宜的那条路径。
+fn push_noise_zones(quads: &[([[f32; 2]; 4], f32, [f32; 3])], zones: &mut Vec<Zone>, tint: bool) {
+    for (p, alpha, rgb) in quads.iter() {
+        if let Some(mut zone) = quad_zone(p, false, *alpha) {
+            if tint {
+                zone.color = Some(*rgb);
+            }
+            zones.push(zone);
+        }
+    }
+}
+
+/// 把一批 `(四个角点, 覆盖度)` 折成方块（`(覆盖度, alpha)` 那一套，没有颜色）。
 fn push_quad_zones(quads: &[([[f32; 2]; 4], f32)], zones: &mut Vec<Zone>, cover: bool) {
     for (p, alpha) in quads.iter() {
-        let (ex, ey) = (p[1][0] - p[0][0], p[1][1] - p[0][1]);
-        let (fx, fy) = (p[3][0] - p[0][0], p[3][1] - p[0][1]);
-        let half = Vector::new((ex * ex + ey * ey).sqrt() * 0.5, (fx * fx + fy * fy).sqrt() * 0.5);
-        if half.x <= 0. || half.y <= 0. {
-            continue;
+        if let Some(zone) = quad_zone(p, cover, *alpha) {
+            zones.push(zone);
         }
-        zones.push(Zone {
-            center: Vector::new((p[0][0] + p[2][0]) * 0.5, (p[0][1] + p[2][1]) * 0.5),
-            half,
-            angle: ey.atan2(ex),
-            invert: false,
-            active: true,
-            ready: false,
-            before_enable: false,
-            opacity: 1.,
-            index: usize::MAX,
-            // 「判定范围让位」按**整块**擦：`judge_cover` 只有 0 / 255 两个值，掩码里就
-            // 不会出现中间灰度，`Masks::render_rings` 便一直走位图膨胀那条便宜路径。
-            // 这一点是性能上的硬要求：只要掩码里有一个像素不是 0/255，它就会退化成
-            // `render_gray_rings` 的逐像素 3×3 灰度膨胀，1080p 下实测 79 ms/帧
-            //（噪域与判定范围同时打开只有 15 FPS，关掉判定范围就有 80 FPS，差的就是它）。
-            // 视觉上也正是注释里写的「从噪域里擦出一条干净的矩形」：原先按 `alpha`
-            // 打折（判定范围默认 alpha 0.1 ⇒ 只擦掉 10%），噪域照样糊在判定范围上。
-            // 顺带避开哨兵问题：`mask.rs` 用 `> 0` 判断「这是不是合成块」，而判定范围
-            // 淡入时 `alpha` 会趋近 0（`judge_range_alpha` 的 `base * (show - dt) / (show - fade)`，
-            // 默认参数下 `dt > 0.9863`），取整成 0 会让整条四边形被当成**普通方块**画成噪域。
-            judge_cover: if cover && *alpha > 0. { 255 } else { 0 },
-            // 合成块只挖洞、不绘制，没有颜色可言。
-            color: None,
-        });
     }
+}
+
+/// 把四个角点反解成一个 `Zone`（中心 / 半尺寸 / 旋转角；角点来自
+/// `Note::draw_force_position_hole` 与 `Note::draw_judge_range`，过完模型栈、已经是 chart
+/// 坐标）。`cover = true` 得到只往掩码覆盖度位图里打点的合成块（挖洞用），`false` 得到
+/// 普通噪域方块（反向强制定位、噪域按键 / 判定线用）。退化（宽或高为 0）返回 `None`。
+fn quad_zone(p: &[[f32; 2]; 4], cover: bool, alpha: f32) -> Option<Zone> {
+    let (ex, ey) = (p[1][0] - p[0][0], p[1][1] - p[0][1]);
+    let (fx, fy) = (p[3][0] - p[0][0], p[3][1] - p[0][1]);
+    let half = Vector::new((ex * ex + ey * ey).sqrt() * 0.5, (fx * fx + fy * fy).sqrt() * 0.5);
+    if half.x <= 0. || half.y <= 0. {
+        return None;
+    }
+    Some(Zone {
+        center: Vector::new((p[0][0] + p[2][0]) * 0.5, (p[0][1] + p[2][1]) * 0.5),
+        half,
+        angle: ey.atan2(ex),
+        invert: false,
+        active: true,
+        ready: false,
+        ready_mix: 1.,
+        before_enable: false,
+        // 合成块（挖洞）不参与绘制，`opacity` 无所谓；真方块（反向强制定位、
+        //「噪域按键 / 判定线」）拿它承载按键 / 判定线自己的淡入淡出。
+        opacity: if cover { 1. } else { alpha.clamp(0., 1.) },
+        index: usize::MAX,
+        // 「判定范围让位」按**整块**擦：`judge_cover` 只有 0 / 255 两个值，掩码里就
+        // 不会出现中间灰度，`Masks::render_rings` 便一直走位图膨胀那条便宜路径。
+        // 这一点是性能上的硬要求：只要掩码里有一个像素不是 0/255，它就会退化成
+        // `render_gray_rings` 的逐像素 3×3 灰度膨胀，1080p 下实测 79 ms/帧
+        //（噪域与判定范围同时打开只有 15 FPS，关掉判定范围就有 80 FPS，差的就是它）。
+        // 视觉上也正是注释里写的「从噪域里擦出一条干净的矩形」：原先按 `alpha`
+        // 打折（判定范围默认 alpha 0.1 ⇒ 只擦掉 10%），噪域照样糊在判定范围上。
+        // 顺带避开哨兵问题：`mask.rs` 用 `> 0` 判断「这是不是合成块」，而判定范围
+        // 淡入时 `alpha` 会趋近 0（`judge_range_alpha` 的 `base * (show - dt) / (show - fade)`，
+        // 默认参数下 `dt > 0.9863`），取整成 0 会让整条四边形被当成**普通方块**画成噪域。
+        judge_cover: if cover && alpha > 0. { 255 } else { 0 },
+        // 合成块只挖洞、不绘制，没有颜色可言；染色由 `push_noise_zones` 事后写。
+        color: None,
+        material: None,
+    })
 }
 
 /// 字模的宽 × 高（格数）。5×7 已是可读性的甜点：再高就要开始画衬线细节，
@@ -508,7 +581,7 @@ const DIGIT_ROWS: [[u8; GLYPH_H]; 10] = [
 ///
 /// 印的号取自 `Zone::index`：关掉「噪域优化」时是条目序号，打开后是噪域编号
 ///（`collect` 决定），这里不再分辨。
-fn draw_zone_numbers(aspect: f32, zones: &[Zone], active_color: [f32; 3], pale_color: [f32; 3], k: [f32; 2]) {
+fn draw_zone_numbers(aspect: f32, zones: &[Zone], active_color: [f32; 3], pale_color: [f32; 3], k: [f32; 2], flip_y: bool) {
     let (proj_x, proj_y) = {
         let gl = unsafe { get_internal_gl() };
         let proj = gl.quad_gl.get_projection_matrix();
@@ -550,11 +623,15 @@ fn draw_zone_numbers(aspect: f32, zones: &[Zone], active_color: [f32; 3], pale_c
             let Some(rows) = DIGIT_ROWS.get(digit) else { continue };
             let dx = x0 + advance * i as f32;
             for (r, row) in rows.iter().enumerate() {
+                // 「颠倒界面」：方块整体沿水平中线镜像之后，编号也要跟着上下翻，
+                // 否则一排镜像过的方块里只有数字是正立的。把行序倒过来即可 ——
+                // 左右顺序只在横向镜像（`flip_x`）时才需要动，这里不动。
+                let row_index = if flip_y { GLYPH_H - 1 - r } else { r };
                 for c in 0..GLYPH_W {
                     if row & (1 << (GLYPH_W - 1 - c)) != 0 {
                         draw_rectangle(
                             dx + c as f32 * cell_x,
-                            y_top - (r + 1) as f32 * cell,
+                            y_top - (row_index + 1) as f32 * cell,
                             cell_x,
                             cell,
                             color,
@@ -571,14 +648,15 @@ fn draw_zone_numbers(aspect: f32, zones: &[Zone], active_color: [f32; 3], pale_c
 /// `Zone::index` 记的是它在**谱面 `blockAreaList` 里的原始序号**（`BlockArea::index`，不是过滤后的
 /// 位置），「简化噪域文字」印的就是这个号。`reuse` 是「噪域优化」：改成印 `BlockArea::slot`，
 /// 也就是**复用号**——同一时刻存在的噪域一定不同号，一条消失后它的号立刻被下一条复用。
-pub fn collect(blocks: &[BlockArea], t: f64, aspect: f32, reuse: bool) -> Vec<Zone> {
+/// `swap` 是「激活性对调」，见 [`BlockArea::is_active`]。
+pub fn collect(blocks: &[BlockArea], t: f64, aspect: f32, reuse: bool, swap: bool) -> Vec<Zone> {
     // 噪域谱面一帧要扫几十万条（60 s 的 720p 噪域谱就有 85 万条），单线程扫一遍就是一个核
     // 跑满整帧。这里按条数分片并行：`par_iter` 的 `filter_map` + `collect` **保持原顺序**，
     // 所以 `zones` 的次序与串行逐条过滤完全一致，后续栅格化/合成的结果逐像素不变。
     // 条数少时（普通谱面几十到几千条）起线程池反而更贵，仍走串行的那条路。
     let keep = |b: &BlockArea| {
         let index = if reuse { b.slot } else { b.index };
-        Zone::from_area(b, t, aspect).map(|zone| Zone { index, ..zone })
+        Zone::from_area(b, t, aspect, swap).map(|zone| Zone { index, ..zone })
     };
     if blocks.len() >= PARALLEL_COLLECT_MIN {
         use rayon::prelude::*;

@@ -1,14 +1,16 @@
-use super::{MSRenderTarget, Matrix, Point, NOTE_WIDTH_RATIO_BASE};
+use super::{MSRenderTarget, Matrix, Point, Vector, NOTE_WIDTH_RATIO_BASE};
 use crate::{
     config::Config,
-    core::{tween::Tweenable, HitSound},
+    core::tween::Tweenable,
     ext::{create_audio_manger, nalgebra_to_glm, tex_from_rgba, SafeTexture},
     fs::FileSystem,
-    health::Health,
     info::ChartInfo,
     particle::{AtlasConfig, ColorCurve, Curve, Emitter, EmitterConfig, Interpolation, ParticleShape},
-    ui::TextPainter,
+    ui::{FontArc, TextPainter},
 };
+// 只有 `play` 构建里才有 `health` 字段（见下面的 `Resource`）。
+#[cfg(feature = "play")]
+use crate::health::Health;
 use anyhow::{bail, Context, Result};
 use macroquad::prelude::*;
 use miniquad::{
@@ -19,6 +21,7 @@ use rand_pcg::{rand_core::SeedableRng, Pcg32};
 use rustc_hash::FxHashMap;
 use sasa::{AudioClip, AudioManager, Sfx};
 use serde::Deserialize;
+use tracing::warn;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, VecDeque},
@@ -300,17 +303,49 @@ pub struct ResourcePack {
     pub noise: Option<NoiseSkin>,
 }
 
+/// 皮肤包对应的文件系统：`None` 是内置那份（`respack/`），`Some` 是用户 / 演出指定的包。
+///
+/// 桌面端按磁盘路径读（zip 或目录）；浏览器里没有磁盘，所以把路径当成**内存文件表的目录名**
+/// 用 —— DPDebugger 的预览会把包摊进 `__dprw_files`，键名就是 `<目录名>/<包内路径>`
+/// （`respack/appendant.retri/info.yml` 这种），引擎只认这个名字，认不出就退回内置皮肤。
+fn pack_fs<T: AsRef<Path>>(path: Option<T>) -> Result<Box<dyn FileSystem + Send + Sync + 'static>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // 内存文件表按「前缀原样拼路径」查（`WasmFileSystem::get` 只是字符串相接），
+        // 所以这里得自己补上分隔符，否则查到的会是 `respackinfo.yml` 这种键。
+        let name = match path {
+            Some(path) => path.as_ref().to_string_lossy().replace('\\', "/"),
+            None => default_skin_dir(),
+        };
+        crate::fs::fs_from_assets(format!("{}/", name.trim_end_matches('/')))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(path) = path {
+            crate::fs::fs_from_file(path.as_ref())
+        } else {
+            crate::fs::fs_from_assets(format!("respack{}", std::path::MAIN_SEPARATOR))
+        }
+    }
+}
+
+/// 网页版没指定皮肤时用哪一份：内存表里摊了官方皮肤包（`appendant.official.zip`）就用它，
+/// 没摊就退回编进 `assets` 的内置皮肤。
+///
+/// 官方包在桌面端本来就是默认皮肤（`common::default_respack_path`），网页版读不到 exe 旁边
+/// 的 `appendant/`，只能靠预览窗口把包摊成 `respack/<包名>/…`，所以这里按内存表探一下。
+#[cfg(target_arch = "wasm32")]
+fn default_skin_dir() -> String {
+    let official = format!("respack/{}/", crate::core::appendant::OFFICIAL);
+    if crate::fs::memory_file(&format!("{official}info.yml")).is_some() {
+        return official;
+    }
+    "respack/".to_owned()
+}
+
 impl ResourcePack {
     pub async fn from_path<T: AsRef<Path>>(path: Option<T>) -> Result<Self> {
-        Self::load(
-            if let Some(path) = path {
-                crate::fs::fs_from_file(path.as_ref())?
-            } else {
-                crate::fs::fs_from_assets(format!("respack{}", std::path::MAIN_SEPARATOR))?
-            }
-            .deref_mut(),
-        )
-        .await
+        Self::load(pack_fs(path)?.deref_mut()).await
     }
 
     pub async fn load(fs: &mut dyn FileSystem) -> Result<Self> {
@@ -580,6 +615,10 @@ impl ParticleEmitter {
         } else {
             (res_pack.info.hit_fx_scale, res_pack.info.hit_fx_duration)
         };
+        // 全局打击特效大小倍率，叠在资源包与 Rr 之上。
+        let fx_scale = fx_scale * config.hit_fx_scale.clamp(0., 10.);
+        // 全局打击特效大小倍率，叠在资源包与 Rr 之上。
+        let fx_scale = fx_scale * config.hit_fx_scale.clamp(0., 10.);
 
         // --------------------------
         // 基础发射器配置（单颗标记粒子）
@@ -729,6 +768,13 @@ impl NoteBuffer {
     }
 }
 
+pub(crate) struct LineDebugLabel {
+    pub text: String,
+    pub model: Matrix,
+    pub size: f32,
+    pub color: Color,
+}
+
 pub struct Resource {
     pub config: Config,
     pub info: ChartInfo,
@@ -755,6 +801,14 @@ pub struct Resource {
     pub icon_resume: SafeTexture,
     pub icon_proceed: SafeTexture,
 
+    /// 「Milthm 界面」的字体。只在开关打开时加载（字体约 6 MB）；放 `RefCell` 是因为界面
+    /// 绘制借的是 `&Resource`（见 `Chart::with_element`），要能从这里借出可变画笔。
+    pub milthm_font: RefCell<Option<TextPainter>>,
+    /// 「Milthm 界面」的暂停键圆底图标；包里没带时为 `None`（那一块不画）。
+    pub milthm_pause: Option<SafeTexture>,
+    /// 「Milthm 界面」顶部进度条用的横向渐隐贴图；包里没带时为 `None`。
+    pub milthm_pro: Option<SafeTexture>,
+
     pub emitter: ParticleEmitter,
 
     pub audio: AudioManager,
@@ -769,6 +823,7 @@ pub struct Resource {
     pub disable_hit_fx: bool,
 
     pub chart_target: Option<MSRenderTarget>,
+    pub(super) effect_input: Option<super::effect::EffectInput>,
 
     /// 「拖影效果」专用的一张整屏缓冲：它自己就是上一帧的画面。
     ///
@@ -783,6 +838,7 @@ pub struct Resource {
     pub keep_target: Option<MSRenderTarget>,
 
     pub no_effect: bool,
+    pub(crate) has_noise_skin: bool,
 
     pub note_buffer: RefCell<NoteBuffer>,
 
@@ -799,6 +855,18 @@ pub struct Resource {
     /// 由 `core::note::Note::render`（非 fake 音符）在开着「强制定位」时每帧推入，
     /// `core::block_area::native::render_all` 消费后清空（`native\mask.rs` 的 `judge_cover`）。
     pub force_position_quads: RefCell<Vec<([[f32; 2]; 4], f32)>>,
+    /// 「噪域按键」用的四边形集合：每个元素是**按键本体**变换到 chart 世界坐标后的四个角点
+    /// （覆盖度恒为 1.0，噪域那一趟照原样画成方块，不挖洞），外加这颗按键**本来要画的颜色**。
+    ///
+    /// 由 `core::note::Note::render` 在开着 `noise_note` 时每帧推入（普通按键是贴图那块矩形、
+    /// 长按是从头到尾的整条），`core::block_area::native::render_all` 消费后清空。
+    pub note_noise_quads: RefCell<Vec<([[f32; 2]; 4], f32, [f32; 3])>>,
+    /// 「噪域判定线」用的四边形集合：每个元素是**判定线本体**变换到 chart 世界坐标后的四个角点
+    /// （覆盖度恒为 1.0，噪域那一趟照原样画成方块，不挖洞），外加这条判定线**本来要画的颜色**。
+    ///
+    /// 由 `core::line::JudgeLine::render` 在开着 `noise_line` 时每帧推入，
+    /// `core::block_area::native::render_all` 消费后清空。
+    pub line_noise_quads: RefCell<Vec<([[f32; 2]; 4], f32, [f32; 3])>>,
     /// 「待判按键」：**还没判定、且判定时刻最早**的那个按键的判定时刻（没有则为 `f64::INFINITY`）。
     ///
     /// 由 `core::note::Note::render` 在开着 `render_pending_note` 时逐帧收敛（普通那一趟顺手
@@ -811,6 +879,12 @@ pub struct Resource {
     /// 打开时：`Note::render` 只画 `pending_note_time` 对应的那一个按键、跳过判定范围 /
     /// 强制定位挖洞等副作用，`JudgeLine::render` 跳过判定线本体。
     pub pending_tint: std::cell::Cell<bool>,
+    /// 「实时 BPM 染色」这一帧的「主流 BPM」：拥有按键最多的那个 BPM 值。
+    ///
+    /// `Chart::render` 每帧按「非 fake 按键各按自己的判定时刻取 `now_bpm`」统计一次（没开染色时置
+    /// `NaN`）；`Note::render` 拿它区分主流 BPM 的按键（保持原色）与其余按键（按 BPM 取深色）。
+    /// 统计口径是**按键个数**而不是时长，因为染色是按颗的，按键多的那个 BPM 才该算「主流」。
+    pub chart_debug_main_bpm: std::cell::Cell<f64>,
     /// 「谱面缩放」(`chart_ratio`) 的当前值（进入动画期间是插值中的那个 `ratio`）。
     ///
     /// 噪域图层是拿**当前相机**的投影矩阵反解出 `chart_to_base` 的，等于把相机缩放整个
@@ -828,6 +902,7 @@ pub struct Resource {
 
 
     pub model_stack: Vec<Matrix>,
+    pub(crate) line_debug_labels: Vec<LineDebugLabel>,
     #[cfg(feature = "play")]
     pub shake_play_mode_deque: VecDeque<(f64, f32)>, // time, acceleration
     #[cfg(feature = "play")]
@@ -940,6 +1015,35 @@ impl Resource {
         #[cfg(feature = "play")]
         let health = Health::new(config.health_mode.clone().unwrap_or_default());
 
+        // 「Milthm 界面」的资源全部随皮肤包走：优先从当前选的包里读，没选包时再试附带包
+        // `appendant.milthm`。字体约 6 MB，这些只在开关打开时读；任何一项缺失都退回默认
+        // 外观，不因为一个界面选项让整局加载失败。
+        let pack_entry = |name: &str| {
+            config
+                .res_pack_path
+                .as_ref()
+                .and_then(|path| crate::core::appendant::entry_file(std::path::Path::new(path), name))
+                .or_else(|| crate::core::appendant::entry(crate::core::appendant::MILTHM, name))
+        };
+        let load_milthm_tex = |name: &str| {
+            pack_entry(name)
+                .and_then(|bytes| image::load_from_memory(&bytes).ok())
+                .map(|img| SafeTexture::from(img).with_filter(GL_LINEAR))
+        };
+        let milthm_font = if config.render_ui_milthm {
+            pack_entry("milthm.ttf").and_then(|bytes| match FontArc::try_from_vec(bytes) {
+                Ok(font) => Some(TextPainter::new(font)),
+                Err(err) => {
+                    warn!("Failed to parse milthm.ttf: {err}");
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let milthm_pause = config.render_ui_milthm.then(|| load_milthm_tex("milthm_pause.png")).flatten();
+        let milthm_pro = config.render_ui_milthm.then(|| load_milthm_tex("milthm_pro.png")).flatten();
+
         macroquad::window::gl_set_drawcall_buffer_capacity(MAX_SIZE * 4, MAX_SIZE * 6);
         Ok(Self {
             config,
@@ -967,6 +1071,10 @@ impl Resource {
             icon_resume: load_tex!("resume.png"),
             icon_proceed: load_tex!("proceed.png"),
 
+            milthm_font: RefCell::new(milthm_font),
+            milthm_pause,
+            milthm_pro,
+
             emitter,
 
             audio,
@@ -981,20 +1089,26 @@ impl Resource {
             disable_hit_fx: false,
 
             chart_target: None,
+            effect_input: None,
             keep_target: None,
             no_effect,
+            has_noise_skin: false,
 
             note_buffer: RefCell::new(NoteBuffer::default()),
 
             block_area_paint: None,
             judge_range_mat: None,
             force_position_quads: RefCell::new(Vec::new()),
+            note_noise_quads: RefCell::new(Vec::new()),
+            line_noise_quads: RefCell::new(Vec::new()),
             pending_note_time: std::cell::Cell::new(f64::INFINITY),
             pending_tint: std::cell::Cell::new(false),
+            chart_debug_main_bpm: std::cell::Cell::new(f64::NAN),
             block_area_chart_scale: [1., 1.],
             sim_touch_points: Vec::new(),
 
             model_stack: vec![Matrix::identity()],
+            line_debug_labels: Vec::new(),
             #[cfg(feature = "play")]
             shake_play_mode_deque: VecDeque::new(),
             #[cfg(feature = "play")]
@@ -1024,7 +1138,12 @@ impl Resource {
             return;
         }
         let pt = self.world_to_screen(Point::default());
-        let pt = vec2(if self.config.flip_x() { -pt.x } else { pt.x }, -pt.y);
+        // `world_to_screen` 给的是谱面坐标（y 朝上），交给粒子世界前要把 y 翻成屏幕方向；
+        // 「颠倒界面」把谱面沿水平中线镜像后，这个方向也要跟着反过来。
+        let pt = self.mirror_point(vec2(
+            if self.config.flip_x() { -pt.x } else { pt.x },
+            if self.config.flip_chart { pt.y } else { -pt.y },
+        ));
         self.emitter.emitter_square.config.base_color = color;
         let count = self.emitter.particle_count;
         self.emitter.emitter_square.emit(pt, count);
@@ -1043,6 +1162,13 @@ impl Resource {
         if !self.config.particle {
             return;
         }
+        // 全局打击特效不透明度，乘在按键颜色自带的 alpha 上。
+        let color = Color::new(
+            color.r,
+            color.g,
+            color.b,
+            color.a * self.config.hit_fx_alpha.clamp(0., 1.),
+        );
         let pt = self.world_to_screen(Point::default());
 
         if self.config.aggressive_particle {
@@ -1074,9 +1200,19 @@ impl Resource {
         if !allow_flip {
             self.emitter.emitter.config.flip_center_chance = 0.0;
         }
+        // 与 `emit_squares_at_origin` 同理：y 的方向由「颠倒界面」决定；镜像还会把
+        // 粒子的朝向翻成 -rotation（左右手互换），所以旋转角也要跟着取反。
+        let flip_y = self.config.flip_chart;
         self.emitter.emit_at(
-            vec2(if self.config.flip_x() { -pt.x } else { pt.x }, -pt.y),
-            if self.res_pack.info.hit_fx_rotate { rotation.to_radians() } else { 0. },
+            self.mirror_point(vec2(
+                if self.config.flip_x() { -pt.x } else { pt.x },
+                if flip_y { pt.y } else { -pt.y },
+            )),
+            if self.res_pack.info.hit_fx_rotate {
+                self.mirror_rotation(if flip_y { -rotation } else { rotation }).to_radians()
+            } else {
+                0.
+            },
             color,
         );
         self.emitter.emitter.config.flip_center_chance = chance;
@@ -1108,18 +1244,24 @@ impl Resource {
             return false;
         }
         self.last_vp = vp;
-        let vp = if self.config.low_resolution_mode {
-            (vp.0 / 2, vp.1 / 2, vp.2 / 2, vp.3 / 2)
-        } else {
-            vp
+        let vp = {
+            let render_scale = self.config.render_scale_factor();
+            if render_scale < 1. {
+                let scale = |v: i32| (v as f32 * render_scale).round() as i32;
+                (scale(vp.0), scale(vp.1), scale(vp.2), scale(vp.3))
+            } else {
+                vp
+            }
         };
         // 拖影走的是单采样的 `keep_target`，多重采样那张既用不上也不该建
         // （建了只会白占一份整屏显存），所以拖影下一律不建 `chart_target`，
         // 之前建过的也一并释放。
         if self.keep_frame() {
             self.chart_target = None;
-        } else if !self.no_effect || self.config.sample_count != 1 || self.config.low_resolution_mode {
+        } else if self.has_noise_skin || !self.no_effect || self.config.sample_count != 1 || self.config.render_scale_factor() < 1. {
             self.chart_target = Some(MSRenderTarget::new((vp.2 as u32, vp.3 as u32), self.config.sample_count));
+        } else {
+            self.chart_target = None;
         }
         fn viewport(aspect_ratio: f32, (x, y, w, h): (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
             let w = w as f32;
@@ -1149,6 +1291,63 @@ impl Resource {
 
     pub fn world_to_screen(&self, pt: Point) -> Point {
         self.model_stack.last().unwrap().transform_point(&pt)
+    }
+
+    /// 「镜像角度」归一化到 [0, 360)；0 表示不镜像。
+    pub fn mirror_angle(&self) -> Option<f32> {
+        let angle = self.config.mirror_angle.rem_euclid(360.);
+        (angle != 0.).then_some(angle)
+    }
+
+    /// 屏幕空间（y 朝下）里沿夹角 `angle`（度，顺时针为正）的镜面矩阵。
+    ///
+    /// θ = 0 时是 `diag(1, -1)`（与 `flip_chart` 同效），θ = 90° 时是 `diag(-1, 1)`
+    /// （与 `flip_x` 同效）。`angle` 由调用方保证已归一化到 (0, 360)。
+    pub fn mirror_matrix(angle: f32) -> Matrix {
+        let (sin, cos) = (2. * angle).to_radians().sin_cos();
+        Matrix::new(cos, sin, 0., sin, -cos, 0., 0., 0., 1.)
+    }
+
+    /// 把方向 `v` 按「镜像角度」`angle`（度，顺时针为正）镜像。
+    pub fn mirror_vector(angle: f32, v: Vector) -> Vector {
+        let (sin, cos) = (2. * angle).to_radians().sin_cos();
+        Vector::new(cos * v.x + sin * v.y, sin * v.x - cos * v.y)
+    }
+
+    /// 谱面本身的模型矩阵：x 由 `flip_x`（水平镜像）、y 由 `flip_chart`（「颠倒界面」，
+    /// 沿屏幕水平中线镜像）决定，「镜像角度」`mirror_angle` 再叠在两者之后。
+    /// `Chart::render` 用它画谱面；谱面之外那些按谱面坐标摆放的绘制（坏键标记等）
+    /// 也要乘上它，才能跟镜面对齐。
+    pub fn chart_model(&self) -> Matrix {
+        let model = Matrix::identity().append_nonuniform_scaling(&Vector::new(
+            if self.config.flip_x() { -1. } else { 1. },
+            if self.config.flip_chart { 1. } else { -1. },
+        ));
+        match self.mirror_angle() {
+            Some(angle) => Self::mirror_matrix(angle) * model,
+            None => model,
+        }
+    }
+
+    /// 把屏幕空间（y 朝下）里的点按「镜像角度」镜像；未开启时原样返回。
+    fn mirror_point(&self, pt: Vec2) -> Vec2 {
+        match self.mirror_angle() {
+            Some(angle) => {
+                let (sin, cos) = (2. * angle).to_radians().sin_cos();
+                vec2(cos * pt.x + sin * pt.y, sin * pt.x - cos * pt.y)
+            }
+            None => pt,
+        }
+    }
+
+    /// 把屏幕空间里的朝向（度）按「镜像角度」镜像；未开启时原样返回。
+    ///
+    /// 镜面把角度 α 映到 2θ - α，所以粒子贴着镜面转过去之后，自身的旋转也要跟着取反方向。
+    fn mirror_rotation(&self, rotation: f32) -> f32 {
+        match self.mirror_angle() {
+            Some(angle) => 2. * angle - rotation,
+            None => rotation,
+        }
     }
 
     pub fn screen_to_world(&self, pt: Point) -> Point {

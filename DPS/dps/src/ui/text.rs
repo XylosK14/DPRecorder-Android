@@ -15,11 +15,6 @@ use once_cell::sync::Lazy;
 use std::borrow::Cow;
 use tracing::debug;
 
-/// 全局字号缩放：`size()` 给的是相对值，最终像素数乘上这个系数。
-///
-/// 界面文字整体偏大，统一收一点比逐个页面调 `size()` 一致。
-const FONT_SCALE: f32 = 0.8;
-
 #[must_use = "DrawText does nothing until you 'draw' it"]
 pub struct DrawText<'a, 's, 'ui> {
     pub ui: &'ui mut Ui<'a>,
@@ -33,10 +28,13 @@ pub struct DrawText<'a, 's, 'ui> {
     multiline: bool,
     h_align: HorizontalAlign,
     scale: Matrix,
+    /* 这一行的字号缩放，取自 `Ui::text_scale` */
+    font_scale: f32,
 }
 
 impl<'a, 's, 'ui> DrawText<'a, 's, 'ui> {
     pub(crate) fn new(ui: &'ui mut Ui<'a>, text: Cow<'s, str>) -> Self {
+        let font_scale = ui.text_scale;
         Self {
             ui,
             text: Some(text),
@@ -49,6 +47,7 @@ impl<'a, 's, 'ui> DrawText<'a, 's, 'ui> {
             multiline: false,
             h_align: HorizontalAlign::Left,
             scale: Matrix::identity(),
+            font_scale,
         }
     }
 
@@ -103,7 +102,7 @@ impl<'a, 's, 'ui> DrawText<'a, 's, 'ui> {
     }
 
     fn get_scale(&self, w: i32) -> f32 {
-        FONT_SCALE * 0.04 * self.size * w as f32
+        self.font_scale * 0.04 * self.size * w as f32
     }
 
     fn measure_inner<'c>(&mut self, text: &'c str, painter: &mut Option<&mut TextPainter>) -> (Section<'c>, Rect) {
@@ -208,13 +207,14 @@ impl<'a, 's, 'ui> DrawText<'a, 's, 'ui> {
         } else {
             Self::paint_on(self.ui.text_painter, section, scale, self.multiline);
         }
+        let flip_ui = self.ui.flip_ui;
         self.ui
             .with((Matrix::new_scaling(1. / s) * self.scale).append_translation(&Vector::new(rect.x, rect.y)), |ui| {
                 ui.apply(|ui| {
                     if let Some(painter) = painter {
-                        painter.submit();
+                        painter.submit(flip_ui);
                     } else {
-                        ui.text_painter.submit();
+                        ui.text_painter.submit(flip_ui);
                     }
                 });
             });
@@ -274,7 +274,8 @@ impl TextPainter {
         self.brush.fonts()[0].as_scaled(scale).line_gap()
     }
 
-    fn submit(&mut self) {
+    /// `flip` 是「颠倒界面」：为真时整句话的字形绕包围盒中心转 180°（见 [`TextPainter::redraw`]）。
+    fn submit(&mut self, flip: bool) {
         let mut flushed = false;
         loop {
             match self.brush.process_queued(
@@ -283,24 +284,25 @@ impl TextPainter {
                         get_internal_gl().flush();
                         flushed = true;
                     }
-                    use miniquad::gl::*;
-                    glBindTexture(GL_TEXTURE_2D, self.cache_texture.raw_miniquad_texture_handle().gl_internal_id());
+                    // 走 miniquad 自己的 `update_texture_part`：它经由纹理绑定缓存记下并恢复
+                    // 0 号单元。裸调 `glBindTexture` 会把 miniquad 的绑定缓存留在字形图集上，
+                    // 之后的全屏 pass 就采到整张图集（整屏乱码）。
                     self.data_buffer.clear();
                     self.data_buffer.reserve(tex_data.len() * 4);
                     for alpha in tex_data {
                         self.data_buffer.extend_from_slice(&[255, 255, 255, *alpha]);
                     }
-                    glTexSubImage2D(
-                        GL_TEXTURE_2D,
-                        0,
-                        rect.min[0] as _,
-                        rect.min[1] as _,
-                        rect.width() as _,
-                        rect.height() as _,
-                        GL_RGBA,
-                        GL_UNSIGNED_BYTE,
-                        self.data_buffer.as_ptr() as _,
-                    );
+                    let ctx = &mut *get_internal_gl().quad_context;
+                    self.cache_texture
+                        .raw_miniquad_texture_handle()
+                        .update_texture_part(
+                            ctx,
+                            rect.min[0] as _,
+                            rect.min[1] as _,
+                            rect.width() as _,
+                            rect.height() as _,
+                            &self.data_buffer,
+                        );
                 },
                 |vertex| {
                     let pos = &vertex.pixel_coords;
@@ -326,23 +328,35 @@ impl TextPainter {
                 Ok(BrushAction::Draw(vertices)) => {
                     self.vertices_buffer.clear();
                     self.vertices_buffer.extend(vertices.into_iter().flatten());
-                    self.redraw();
+                    self.redraw(flip);
                     break;
                 }
                 Ok(BrushAction::ReDraw) => {
-                    self.redraw();
+                    self.redraw(flip);
                     break;
                 }
             }
         }
     }
 
-    fn redraw(&self) {
+    fn redraw(&self, flip: bool) {
         let gl = unsafe { get_internal_gl() }.quad_gl;
         gl.texture(Some(self.cache_texture));
-        for vertices in self.vertices_buffer.chunks_exact(4) {
-            gl.geometry(vertices, &[0, 2, 3, 0, 1, 3]);
+        // 「颠倒界面」：一句话的所有字形要作为**一个整体**绕包围盒中心转 180°。
+        // 逐 4 顶点各转一次只会让每个字原地倒置、字序不动，那不是转整块 UI。
+        if flip {
+            let vertices = super::flipped_geometry(self.vertices_buffer.iter());
+            for quad in vertices.chunks_exact(4) {
+                gl.geometry(quad, &[0, 2, 3, 0, 1, 3]);
+            }
+        } else {
+            for quad in self.vertices_buffer.chunks_exact(4) {
+                gl.geometry(quad, &[0, 2, 3, 0, 1, 3]);
+            }
         }
+        // 画完把 `quad_gl` 的「当前纹理」复位：字形图集只属于这一次文字绘制，
+        // 留在状态里会让之后不带纹理的全屏 pass（特效/视频）把它当画面采样（整屏乱码）。
+        gl.texture(None);
     }
 }
 

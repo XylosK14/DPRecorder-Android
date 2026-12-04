@@ -4,11 +4,14 @@ import { createRouter, createWebHistory } from 'vue-router';
 import RenderView from '../RenderView.vue';
 import BatchView from '../BatchView.vue';
 import ChartModView from '../ChartModView.vue';
+import ChartEditView from '../ChartEditView.vue';
+import ScoreCalcView from '../ScoreCalcView.vue';
 import RPEView from '../RPEView.vue';
 import TasksView from '../TasksView.vue';
 import SettingsView from '../SettingsView.vue';
 import VideoNoiseView from '../VideoNoiseView.vue';
 import MalodyImportView from '../MalodyImportView.vue';
+import BerryImportView from '../BerryImportView.vue';
 
 import { useOnLoaded } from '../App.vue';
 import { beginPageLoad } from '../pageLoad';
@@ -20,13 +23,18 @@ const router = createRouter({
   routes: [
     { path: '/', name: 'render', component: RenderView },
     { path: '/batch', name: 'batch', component: BatchView },
+    // DPE 的「编辑窗口」：从谱面列表挑谱面，进到编辑界面（目前只有列表本身）。
+    { path: '/chart-edit', name: 'chart-edit', component: ChartEditView },
     // DPE 的「谱面修改」：谱面列表也在这页顶部（批量页开 `listOnly` + `scope: 'dpe'` 的那份嵌进去），
     // 所以不再单独给谱面列表开一条路由。
     { path: '/chart-mod', name: 'chart-mod', component: ChartModView },
+    // DPE 的「分数计算器」：导入一张谱面，按指定分数反推判定策略，写成新谱面包。
+    { path: '/score-calc', name: 'score-calc', component: ScoreCalcView },
     { path: '/bind', name: 'bind', component: RPEView },
     { path: '/tasks', name: 'tasks', component: TasksView },
     { path: '/noise', name: 'noise-player', component: VideoNoiseView },
     { path: '/malody', name: 'malody-import', component: MalodyImportView },
+    { path: '/berry', name: 'berry-import', component: BerryImportView },
     { path: '/settings', name: 'settings', component: SettingsView },
   ],
   scrollBehavior(_to, from, savedPosition) {

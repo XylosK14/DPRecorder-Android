@@ -1,7 +1,5 @@
-crate::tl_file!("parser");
-
 use super::{
-    BlockArea, BlockAreaRenderer, BlockGroup, BpmList, Effect, JudgeLine, JudgeLineKind, Matrix, NextArea, Resource, UIElement, Vector,
+    BlockArea, BlockAreaRenderer, BlockGroup, BpmList, Effect, JudgeLine, JudgeLineKind, Matrix, NextArea, NoiseLayer, NoteKind, Resource, UIElement, Vector,
 };
 use crate::{
     core::Object,
@@ -46,6 +44,15 @@ pub struct Chart {
     /// rpe-next v220 噪域（同一份 `blockAreaList` 里另一套字段的条目），时间单位是**全局 beat**，
     /// 解析时就靠谱面 BPM 表换算成秒了。
     pub next_block_areas: Vec<NextArea>,
+    /// rpe-next v230 的噪域层（`noiseAreaLayers`）：每条噪域按 `layerId` 归到其中一层。
+    ///
+    /// 没有层字段的谱面只有一层 `default`（见 [`super::NoiseLayers`]），旧谱面的行为不变。
+    pub next_noise_layers: Vec<NoiseLayer>,
+    noise_reveal_texture: RefCell<Option<crate::ext::SafeTexture>>,
+    pub(crate) noise_skins: Vec<Option<super::block_area::skin::Skin>>,
+    /// rpe-next 噪域的遮挡规则：为真时层内只有**恰好一次**反转才算减掉覆盖（v230 的层模型
+    /// 与 `noiseAreaOptions.ignoreTripleInversion` 都走这一套），为假时按奇偶规则。
+    pub next_single_inversion: bool,
     /// 这一帧被噪域吞掉的触摸（`(手指 id, chart 坐标)`）：处于 `Active` 相位噪域里的手指。
     ///
     /// 官方语义：这些触点**不参与判定**（下面的按键打不中），同时噪域上会以它们为圆心
@@ -57,7 +64,11 @@ pub struct Chart {
     block_area_renderer: RefCell<BlockAreaRenderer>,
 
     order: Vec<usize>,
-    attach_ui: [Option<usize>; 7],
+    /// 每种 UI 元素绑到了哪条判定线（下标 = `UIElement as usize - 1`）。
+    ///
+    /// 长度必须覆盖 `UIElement` 的最大编号：`with_element` 按 `element as usize - 1` 取，
+    /// 加了新元素而没扩这里会直接越界 panic。
+    attach_ui: [Option<usize>; 8],
     trs: Vec<Matrix>,
     /// 「谱面修改」是否已经落到这份谱面上。
     ///
@@ -68,6 +79,14 @@ pub struct Chart {
     /// 配置里的改谱开关在这一趟之后**仍然保持打开**：纯配置谱面 / 定轨谱面的画面（拍平、噪域、
     /// 判定范围）渲染时还要读它们，清掉就没画面了。
     chart_mods_applied: bool,
+    /// 「卡顿变速」是否已经落到这份谱面上：与 `chart_mods_applied` 同理，渲染器先改一遍、
+    /// `GameScene` 再按同一份配置调一次时不能把曲线叠两层。
+    stutter_speed_applied: bool,
+    /// 「分数策略」：谱面包根上的 `strategy.json`（Editor 的分数计算器写进去的）。
+    ///
+    /// AUTOPLAY 判定时按它把点名的按键打成 Good / Bad / Miss（见 `crate::score`）；
+    /// 为空表示这张谱面没有策略，一切照旧。
+    pub score_strategy: Option<crate::score::ScoreStrategy>,
 }
 
 impl Chart {
@@ -80,7 +99,7 @@ impl Chart {
         hitsounds: HitSoundMap,
         fonts: Vec<RefCell<TextPainter>>,
     ) -> Self {
-        let mut attach_ui = [None; 7];
+        let mut attach_ui = [None; 8];
         let mut order = (0..lines.len())
             .filter(|it| {
                 if let Some(element) = lines[*it].attach_ui {
@@ -106,23 +125,29 @@ impl Chart {
             fonts,
             block_areas: Vec::new(),
             next_block_areas: Vec::new(),
+            next_noise_layers: Vec::new(),
+            noise_skins: Vec::new(),
+            noise_reveal_texture: RefCell::new(None),
+            next_single_inversion: false,
             blocked_touches: Vec::new(),
             block_groups: Vec::new(),
             block_area_renderer: RefCell::new(BlockAreaRenderer::default()),
             trs,
             chart_mods_applied: false,
+            stutter_speed_applied: false,
+            score_strategy: None,
         }
     }
 
-    /// 「谱面修改」的统一入口（见 `core::chart_mod`）：纯配置谱面、定轨谱面、隐藏按键与按键那一层都在
-    /// 这里落到谱面上。**四类互斥**，同一时刻只有一类生效（见 `chart_mod::Mods::from_config`）；
-    /// 按键那一层的落地顺序就是用户勾选的先后（`mods.steps`）。
+    /// 「谱面修改」的统一入口（见 `core::chart_mod`）：纯配置谱面、定轨谱面、旋转式谱面、扫线式谱面、
+    /// 隐藏按键与按键那一层都在这里落到谱面上。**八类互斥**，同一时刻只有一类生效
+    /// （见 `chart_mod::Mods::from_config`）；按键那一层的落地顺序就是用户勾选的先后（`mods.steps`）。
     ///
-    /// 其中三步要改判定线布局，得在这里落地：「纯配置谱面」还会**新增**左右两条竖判定线，而
-    /// `render` / `render_pending_tint` 只遍历 `order`，所以新判定线要按 `new` 里同一套规则补进去；
-    /// 「陈列按键」会把整张谱面收到一条基准线上、其余判定线删掉，所以落地之后要按同一条规则重建
-    /// 绘制顺序与 `attach_ui` 索引表 —— 界面判定线与贴图 / 文字 / 画笔判定线一并保留。其余各项只动
-    /// 按键自己，交给 `chart_mod::apply_step`。
+    /// 其中几步要改判定线布局，得在这里落地：「纯配置谱面」还会**新增**左右两条竖判定线，「旋转式谱面」
+    /// 追加一条扫过的判定线，「扫线式谱面」追加扫动线与两条安全区界线，而 `render` / `render_pending_tint`
+    /// 只遍历 `order`，所以新判定线要按 `new` 里同一套规则补进去；「陈列按键」会把整张谱面收到一条基准线
+    /// 上、其余判定线删掉，所以落地之后要按同一条规则重建绘制顺序与 `attach_ui` 索引表 —— 界面判定线与
+    /// 贴图 / 文字 / 画笔判定线一并保留。其余各项只动按键自己，交给 `chart_mod::apply_step`。
     ///
     /// 结尾统一收尾一次（重算双押提示、重建判定线缓存，见 `chart_mod::finish`）：缓存按 `above` /
     /// `speed` / 长按尾端分桶，这几样都可能被前面的功能改过。
@@ -145,6 +170,24 @@ impl Chart {
         // 定轨谱面与纯配置谱面互斥，所以它出现时一定是单独一类，直接当第一步。
         if let Some(lanes) = &mods.lane {
             super::fixed_lane::apply(&mut self.lines, lanes, aspect);
+        }
+        // 旋转式谱面同理，并且会在末尾追加一条扫过的判定线，得补进绘制顺序里。
+        if let Some(rotary) = &mods.rotary {
+            let before = self.lines.len();
+            super::rotary::apply(&mut self.lines, rotary, aspect);
+            if self.lines.len() > before {
+                self.order.extend(before..self.lines.len());
+                self.order.sort_unstable_by_key(|it| (self.lines[*it].z_index, *it));
+            }
+        }
+        // 扫线式谱面：末尾追加「扫动的判定线 + 两条安全区界线」三条，同样要补进绘制顺序。
+        if let Some(sweep) = &mods.sweep {
+            let before = self.lines.len();
+            super::sweep::apply(&mut self.lines, sweep, aspect);
+            if self.lines.len() > before {
+                self.order.extend(before..self.lines.len());
+                self.order.sort_unstable_by_key(|it| (self.lines[*it].z_index, *it));
+            }
         }
         for step in &mods.steps {
             match step {
@@ -181,6 +224,37 @@ impl Chart {
         super::chart_mod::finish(&mut self.lines);
     }
 
+    /// 全谱卡顿变速（见 `core::stutter_speed`）：谱面修改之后再整体叠一层。
+    ///
+    /// 它不算「谱面修改」，也不走 `Mods`，所以谱面修改开着时照样能叠；但同一份谱面只该生效一次，
+    /// 渲染器先改一遍、`GameScene` 再调一次时由 `stutter_speed_applied` 挡掉。
+    /// `track_end` 用来把曲线铺满整局（与谱面修改那份是同一个终点）。
+    pub fn apply_stutter_speed(&mut self, interval: f64, freeze: f64, track_end: f64) {
+        if self.stutter_speed_applied {
+            return;
+        }
+        self.stutter_speed_applied = true;
+        super::stutter_speed::apply(&mut self.lines, interval, freeze, track_end);
+        super::chart_mod::finish(&mut self.lines);
+    }
+
+    /// 谱面里最后一个按键结束的时刻：长条取尾端，其余取判定时刻；没有按键时为 `0`。
+    ///
+    /// 谱面允许按键写到音乐结束之后（长条尾端写成整曲长度之外很常见），而 `Resource::new` 把
+    /// `track_length` 封顶在音乐长度。`GameScene` 与渲染器据此把这一局的结束时刻往后放，否则
+    /// 最后那几个按键会播到一半就被切掉。
+    pub fn last_note_time(&self) -> f64 {
+        self.lines
+            .iter()
+            .flat_map(|it| it.notes.iter())
+            .map(|note| match &note.kind {
+                NoteKind::Hold { end_time, .. } => end_time.max(note.time),
+                _ => note.time,
+            })
+            .filter(|time| time.is_finite())
+            .fold(0., f64::max)
+    }
+
     /// 只留 `base` 这一条判定线（「陈列按键」之后）：其余可改判定线连同按键一起丢掉，界面判定线与
     /// 贴图 / 文字 / 画笔判定线保留，再按 `new` 里那套规则重建 `order` 与 `attach_ui`。
     fn keep_line(&mut self, base: usize) {
@@ -191,7 +265,7 @@ impl Chart {
             keep
         });
 
-        let mut attach_ui = [None; 7];
+        let mut attach_ui = [None; 8];
         let mut order = Vec::with_capacity(self.lines.len());
         for (index, line) in self.lines.iter().enumerate() {
             match line.attach_ui {
@@ -216,6 +290,12 @@ impl Chart {
     pub fn with_block_area_style(self, f: impl FnOnce(&mut super::BlockAreaStyle)) -> Self {
         f(&mut self.block_area_renderer.borrow_mut().style);
         self
+    }
+
+    /// 这种 UI 元素是否绑到了某条判定线上。
+    #[inline]
+    pub fn has_element(&self, element: UIElement) -> bool {
+        self.attach_ui[element as usize - 1].is_some()
     }
 
     #[inline]
@@ -261,7 +341,18 @@ impl Chart {
         Ok(())
     }
 
+    pub(crate) fn has_noise_skin(&self) -> bool {
+        self.noise_skins.iter().any(Option::is_some)
+    }
+
+    fn reset_noise_skins(&self) {
+        for skin in self.noise_skins.iter().flatten() {
+            skin.reset();
+        }
+    }
+
     pub fn reset(&mut self) {
+        self.reset_noise_skins();
         self.lines.iter_mut().flat_map(|it| it.notes.iter_mut()).for_each(|note| {
             note.judge = JudgeStatus::NotJudged;
             note.protected = false;
@@ -279,6 +370,7 @@ impl Chart {
     /// ⚠️ 不能改用 `reset()`：它把每个音符都改成 `NotJudged`、动画时刻归零，判定器重扫时会
     /// 把回退点之前的音符**一口气全判掉**，音符也会以开局那一刻的样子堆在判定线上。
     pub fn rewind_to(&mut self, time: f64) {
+        self.reset_noise_skins();
         self.lines.iter_mut().flat_map(|it| it.notes.iter_mut()).for_each(|note| {
             if note.time >= time {
                 note.judge = JudgeStatus::NotJudged;
@@ -307,6 +399,12 @@ impl Chart {
             line.update(res, tr, &mut guard, index);
         }
         drop(guard);
+        // 旋转式谱面的按键位置是常量，可见性全靠烘焙好的 `object.alpha`。按键的动画时刻平时只由
+        // `Note::update` 推进，而它只管还在 `update_order` 里的按键，判掉之后 alpha 会冻在旧时刻上
+        //（见 `rotary::sync_visibility` 的说明），所以这里统一喂一遍当前时刻。扫线式谱面同理。
+        if res.config.rotary_chart || res.config.sweep_chart {
+            super::rotary::sync_visibility(&mut self.lines, res.time);
+        }
         for effect in &mut self.extra.effects {
             effect.update(res);
         }
@@ -318,6 +416,8 @@ impl Chart {
         }
     }
 
+    // 只有 video 那条渲染路径（见下面的 `render`）用它，关掉 video 的构建里用不上。
+    #[cfg(feature = "video")]
     fn hex_to_color(hex: &str, fallback: Color) -> Color {
         let hex = hex.strip_prefix('#').unwrap_or(hex);
         if hex.len() != 6 {
@@ -337,7 +437,8 @@ impl Chart {
         // 「待判按键」：每帧重新收敛一次「判定时刻最靠前的那个还没判定的按键」
         //（`Note::render` 顺手往小里更新），染色那一趟靠它认出要染色的按键。
         res.pending_note_time.set(f64::INFINITY);
-        res.apply_model_of(&Matrix::identity().append_nonuniform_scaling(&Vector::new(if res.config.flip_x() { -1. } else { 1. }, -1.)), |res| {
+        let chart_model = res.chart_model();
+        res.apply_model_of(&chart_model, |res| {
             #[cfg(feature = "video")]
             for (video, attach) in &self.extra.videos {
                 if let Some(attach) = attach {
@@ -372,7 +473,35 @@ impl Chart {
             // 「Clock Paradox」：正中的白线大表盘同样垫在判定线与按键下面。
             crate::core::clock_paradox_sp::render(res);
 
+            // 「实时 BPM 染色」：每帧先统计一次全谱的「主流 BPM」——拥有按键最多的那个 BPM 值。
+            // 统计口径是按键个数而不是时长：染色是按颗的，按键多的那个 BPM 才该算「主流」。
+            // 放在渲染入口而不是按键里，是因为这个值要看全谱；每帧只多一次 O(按键数) 的遍历。
             let mut guard = self.bpm_list.borrow_mut();
+            if res.config.chart_debug_ui && res.config.chart_debug_ui_bpm_color {
+                let mut counted: Vec<(i64, f64, u32)> = Vec::new();
+                for (line_id, line) in self.lines.iter().enumerate() {
+                    for note in &line.notes {
+                        if note.fake {
+                            continue;
+                        }
+                        let bpm = guard.bpm_at(note.time, line_id);
+                        let key = (bpm * 1000.).round() as i64;
+                        match counted.iter_mut().find(|(k, _, _)| *k == key) {
+                            Some((_, _, count)) => *count += 1,
+                            None => counted.push((key, bpm, 1)),
+                        }
+                    }
+                }
+                let mut best = (0., 0u32);
+                for (_, bpm, count) in counted {
+                    if count > best.1 {
+                        best = (bpm, count);
+                    }
+                }
+                res.chart_debug_main_bpm.set(best.0);
+            } else {
+                res.chart_debug_main_bpm.set(f64::NAN);
+            }
             for id in &self.order {
                 // 「痉挛SP」：谱面里摆在正中、没有音符、只用来被插画顶替的判定线不画
                 //（不管谱面把它们的 `alpha` 写成多少）；按键所在那根线照常显示。
@@ -422,7 +551,8 @@ impl Chart {
     /// `output()`，正好把刚染好的按键盖掉。
     pub fn render_pending_tint(&self, ui: &mut Ui, res: &mut Resource) {
         res.pending_tint.set(true);
-        res.apply_model_of(&Matrix::identity().append_nonuniform_scaling(&Vector::new(if res.config.flip_x() { -1. } else { 1. }, -1.)), |res| {
+        let chart_model = res.chart_model();
+        res.apply_model_of(&chart_model, |res| {
             let mut guard = self.bpm_list.borrow_mut();
             for id in &self.order {
                 self.lines[*id].render(ui, res, &self.lines, &mut guard, &self.settings, *id);
@@ -446,6 +576,56 @@ impl Chart {
     /// 注意必须在 MSAA `blit()` **之后**调用：blit 会把多重采样 FBO 解析成
     /// `chart_target.output()`，之后屏幕上显示的就是那张已经解析好的纹理，所以这里直接
     /// 写 `output()`，写进多重采样输入 FBO 反而会被丢掉。
+    pub(crate) fn render_noise_reveal(&self, res: &Resource) {
+        if !res.config.render_block_area || res.config.fixed_lane_chart || res.config.chart_mod_arrange
+            || res.config.pure_config_chart || res.config.rotary_chart || res.config.sweep_chart
+        {
+            return;
+        }
+        use super::block_area::{next, reveal};
+        let native = super::block_area::collect_zones(
+            &self.block_areas,
+            res.time,
+            res.aspect_ratio,
+            false,
+            res.config.block_area_swap_activation,
+        );
+        if !res.config.block_area_reveal_cutouts {
+            reveal::draw_individual(res, native.into_iter().chain(next::zones(&self.next_block_areas, res.time, res.aspect_ratio)));
+            return;
+        }
+        let (_, _, vw, vh) = res.last_vp;
+        let scale = (1280. / vw.max(vh).max(1) as f32).min(1.);
+        let width = (vw as f32 * scale).round().max(1.) as usize;
+        let height = (vh as f32 * scale).round().max(1.) as usize;
+        let mut state = vec![0; width * height];
+        reveal::combine(&mut state, width, height, res, &native, false);
+        for areas in self.next_block_areas.chunk_by(|a, b| a.layer() == b.layer()) {
+            let zones = next::zones(areas, res.time, res.aspect_ratio);
+            reveal::combine(&mut state, width, height, res, &zones, self.next_single_inversion);
+        }
+        if !state.iter().any(|&value| value != 0) {
+            return;
+        }
+        let rgba = reveal::outline(
+            &state, width, height, res.config.block_area_normal_color,
+            res.config.block_area_reveal_alpha.clamp(0., 1.), res.config.block_area_reveal_outline,
+        );
+        let mut cached = self.noise_reveal_texture.borrow_mut();
+        if let Some(texture) = cached.as_ref().filter(|t| t.width() == width as f32 && t.height() == height as f32) {
+            texture.update(&Image { bytes: rgba, width: width as u16, height: height as u16 });
+        } else {
+            let texture = Texture2D::from_rgba8(width as u16, height as u16, &rgba);
+            texture.set_filter(FilterMode::Nearest);
+            *cached = Some(texture.into());
+        }
+        let top = 1. / res.aspect_ratio;
+        draw_texture_ex(
+            **cached.as_ref().unwrap(), -1., -top, WHITE,
+            DrawTextureParams { dest_size: Some(vec2(2., 2. * top)), ..Default::default() },
+        );
+    }
+
     pub fn render_block_area(&self, res: &mut Resource) {
         // 判定范围（`Chart::render` 里画的，在本函数之前）读的是**上一帧**烘出来的噪域掩码
         // 画布 + 判定范围材质；这里先清掉，等这一帧的管线跑完（`native/shader.rs` 里
@@ -453,13 +633,25 @@ impl Chart {
         // 噪域整个关掉时它就一直保持 None，判定范围恢复原样。
         res.block_area_paint = None;
         res.judge_range_mat = None;
-        // 「定轨谱面」与「陈列按键」都不画噪域：谱面被拍平到轨道、或整张收成一条基准线之后，
-        // 方块与「强制定位」的挖洞都失去几何意义，判定范围也一并让开（它要
-        // `block_area_paint` / `judge_range_mat` 两个都非空才画）。开关只看配置，所以
-        // 与是否真的转换过无关 —— 同时打开时同样不画。按键那边照样会往
-        // `force_position_quads` 里推矩形，这里顺手清掉，免得越攒越多。
-        if res.config.fixed_lane_chart || res.config.chart_mod_arrange {
+        if res.config.block_area_reveal {
             res.force_position_quads.borrow_mut().clear();
+            res.note_noise_quads.borrow_mut().clear();
+            res.line_noise_quads.borrow_mut().clear();
+            return;
+        }
+        // 「定轨谱面」「旋转式谱面」「扫线式谱面」与「陈列按键」都不画噪域：谱面被拍平到轨道、盘到
+        // 圆周上、摞到扫过的判定线上、或整张收成一条基准线之后，方块与「强制定位」的挖洞都失去几何
+        // 意义，判定范围也一并让开（它要 `block_area_paint` / `judge_range_mat` 两个都非空才画）。
+        // 开关只看配置，所以与是否真的转换过无关 —— 同时打开时同样不画。按键那边照样会往
+        // `force_position_quads` 里推矩形，这里顺手清掉，免得越攒越多。
+        if res.config.fixed_lane_chart
+            || res.config.chart_mod_arrange
+            || res.config.rotary_chart
+            || res.config.sweep_chart
+        {
+            res.force_position_quads.borrow_mut().clear();
+            res.note_noise_quads.borrow_mut().clear();
+            res.line_noise_quads.borrow_mut().clear();
             return;
         }
         // 「强制定位」：**不理谱面自带的 `blockAreaList`**（谱面一条噪域都没有也照样生效），
@@ -493,22 +685,31 @@ impl Chart {
             super::block_area::render_native_block_areas(res, &[], &[], &[], time, flip_x, simplified, reuse, &self.blocked_touches);
             return;
         }
-        if res.config.pure_config_chart
-            || (!res.config.render_block_area && !res.config.simplified_block_area)
-            || (!force && self.block_areas.is_empty() && self.next_block_areas.is_empty())
+        // 「噪域按键」「噪域判定线」自己也要能出画面：谱面一条噪域都没有、噪域总开关也关着时，
+        // 这一趟仍要跑（方块列表全空，`render_all` 只画按键 / 判定线推出来的那些矩形）。
+        let noise_quads = res.config.noise_note || res.config.noise_line;
+        if !noise_quads
+            && (res.config.pure_config_chart
+                || (!res.config.render_block_area && !res.config.simplified_block_area)
+                || (!force && self.block_areas.is_empty() && self.next_block_areas.is_empty()))
         {
             return;
         }
+        // 纯配置谱面、或噪域总开关关着时，谱面自带的噪域整层不画（纯配置下那些方块按判定线
+        // 原先的坐标定位，画出来与拍平后的按键对不上）。「噪域按键」不受这条影响。
+        let show_chart_noise =
+            !res.config.pure_config_chart && (res.config.render_block_area || res.config.simplified_block_area);
         let time = res.time;
         let forced = [BlockArea::force_position_fullscreen()];
         // 全屏那块合成噪域铺在**下层**：`render_all` 先铺 `underlay`、再铺 `blocks`，所以
         // 勾了「保留原噪域」时谱面自带的方块画在它上面（编号、岩浆贴图、简化文字都照旧）。
         // 反向强制定位没有全屏块，`underlay` 是空的。
         let underlay: &[BlockArea] = if force && !force_invert { &forced } else { &[] };
-        // 谱面自带的方块：强制定位默认整层换掉，勾了「保留原噪域」才并进来（反向时同理）。
-        let blocks: &[BlockArea] = if force && !keep_noise { &[] } else { &self.block_areas };
+        // 谱面自带的方块：强制定位默认整层换掉，勾了「保留原噪域」才并进来（反向时同理）；
+        // 噪域总开关关掉时也整层不画，只留「噪域按键」。
+        let blocks: &[BlockArea] = if !show_chart_noise || (force && !keep_noise) { &[] } else { &self.block_areas };
         // 同上，rpe-next 那批噪域也算谱面自带的：跟着原版噪域一起保留或一起忽略。
-        let next: &[NextArea] = if force && !keep_noise { &[] } else { &self.next_block_areas };
+        let next: &[NextArea] = if !show_chart_noise || (force && !keep_noise) { &[] } else { &self.next_block_areas };
         let flip_x = res.config.flip_x();
         // 噪域现在只有一条管线：Phira-Pro 的原生实现（掩码 + 原版 Unity 面元着色器）。
         // 「简化噪域」**不是另一条路**，而是让同一份官方材质退化成「纯色 × 不透明度」
@@ -517,6 +718,41 @@ impl Chart {
         let simplified = res.config.simplified_block_area || self.block_area_renderer.borrow().style.simplified;
         // 「噪域复用」同理：只换「简化噪域文字」印的号（条目序号 → 噪域编号），不碰画面。
         let reuse = res.config.block_area_reuse || self.block_area_renderer.borrow().style.reuse;
-        super::block_area::render_native_block_areas(res, underlay, blocks, next, time, flip_x, simplified, reuse, &self.blocked_touches);
+        if force || simplified || res.keep_frame() || res.config.block_area_ignore_skin || !self.has_noise_skin() || res.chart_target.is_none() {
+            super::block_area::render_native_block_areas(res, underlay, blocks, next, time, flip_x, simplified, reuse, &self.blocked_touches);
+            return;
+        }
+
+        super::block_area::render_native_block_areas(res, underlay, blocks, &[], time, flip_x, simplified, reuse, &self.blocked_touches);
+        let touches = if res.config.block_area_hover { self.blocked_touches.as_slice() } else { &[] };
+        for (layer_index, skin) in self.noise_skins.iter().enumerate() {
+            let start = next.partition_point(|area| area.layer() < layer_index);
+            let end = next.partition_point(|area| area.layer() <= layer_index);
+            let areas = &next[start..end];
+            if areas.is_empty() {
+                continue;
+            }
+            if let Some(skin) = skin {
+                let mut zones = super::block_area::next::zones(areas, time, res.aspect_ratio);
+                let [sx, sy] = res.block_area_chart_scale;
+                let fx = if flip_x { -1. } else { 1. };
+                let fy = if res.config.flip_chart { -1. } else { 1. };
+                let transform = |point: Vector| {
+                    let point = Vector::new(fx * point.x, fy * point.y);
+                    res.mirror_angle().map_or(point, |angle| Resource::mirror_vector(-angle, point))
+                };
+                for zone in &mut zones {
+                    zone.center = transform(zone.center).component_mul(&Vector::new(sx, sy));
+                    zone.half = zone.half.component_mul(&Vector::new(sx, sy));
+                    let dir = transform(Vector::new(zone.angle.cos(), zone.angle.sin()));
+                    zone.angle = dir.y.atan2(dir.x);
+                }
+                let touches: Vec<_> = touches.iter().map(|&(id, p)| (id, transform(p).component_mul(&Vector::new(sx, sy)))).collect();
+                if skin.render(res, &zones, &touches) {
+                    continue;
+                }
+            }
+            super::block_area::render_native_block_areas(res, &[], &[], areas, time, flip_x, simplified, reuse, &self.blocked_touches);
+        }
     }
 }

@@ -12,11 +12,12 @@ use macroquad::{miniquad::gl::*, prelude::*};
 use ndarray::{s, Array1};
 use dps::{
     config::{ChallengeModeColor, Config, Mods},
-    core::{internal_id, HitSound, MSRenderTarget, Note, ResourcePack},
+    core::{internal_id, HitSound, MSRenderTarget, Note, NoteKind, ResourcePack},
     ext::{NotNanExt, SafeTexture, BLACK_TEXTURE},
     fs::{self, FileSystem},
     info::ChartInfo,
     scene::{game::WAIT_TIME, BasicPlayer, EndingScene, GameMode, GameScene, LoadingScene},
+    score::{plan_lead, PlanJudgement},
     time::TimeManager,
     ui::{FontArc, TextPainter},
     Main,
@@ -89,6 +90,8 @@ impl Drop for TempPath {
 ///    此时 DPS 侧还要另加字段并在 `DPS/dps/src/core/` 里读取）。
 /// 3. `impl Default for RenderConfig` 加默认值 —— **必须和前端 `src/model.ts` 的 `DEFAULT_RENDER_CONFIG` 一致**，
 ///    否则「界面显示的默认值」和「命令行直接渲染的默认值」会对不上。
+///    例外是八套谱面演出动画的参数：它们的默认值只在 `assets/chart-animation.toml` 里写一份，
+///    这里与前端都从 `dps::config::Config::default()` 取（前端启动时向后端要一份）。
 /// 4. `config.toml` 加一行 `camelCaseKey = 值   # 中文说明`。注意只有 CLI 不带 `--config` 时才读 toml，
 ///    且 dev 时实际被读的是 exe 同目录那份 `src-tauri/target/debug/config.toml`
 ///    （见本文件下面 `current_exe()?.parent().unwrap().join("config.toml")` 那段），两份都要同步。
@@ -102,6 +105,8 @@ impl Drop for TempPath {
 #[serde(rename_all = "camelCase", default)]
 pub struct RenderConfig {
     pub resolution: (u32, u32),
+    /// 渲染分辨率倍率：按比例降采样（0.25~1.0），1 = 原样；与「低分辨率模式」互斥时以 0.5 为准。
+    pub render_scale: f32,
     pub ending_length: f64,
     pub render_loading: bool,
     pub hires: bool,
@@ -111,7 +116,33 @@ pub struct RenderConfig {
     pub chart_debug_note: f32,
     /// 按键调试文本显示哪些项（逗号分隔，见 dps 的 `core::note::debug_note_text`）。
     pub chart_debug_note_fields: String,
+    /// 「界面调试」：在界面上叠一行调试文本（目前只有「按键数量」）。
+    pub chart_debug_ui: bool,
+    /// 界面调试文本的中心锚点：X 以画面半宽为单位、Y 以画面半高为单位，0 为画面中心，1 为边缘，Y 向上为正。
+    pub chart_debug_ui_anchor_x: f32,
+    pub chart_debug_ui_anchor_y: f32,
+    /// 界面调试文本的字号，与 dps 的 `Ui::text` 的 size 同单位。
+    pub chart_debug_ui_size: f32,
+    /// 界面调试文本的不透明度，0~1。
+    pub chart_debug_ui_alpha: f32,
+    /// 「按键数量」总开关：`Note: 已判定 / 总数` 那一段。
+    pub chart_debug_ui_note_count: bool,
+    /// 「按键数量」里各键型的分类计数，拼在 `Note` 那段后面的括号里，顺序 TAP / HOLD / FLICK / DRAG。
+    pub chart_debug_ui_tap: bool,
+    pub chart_debug_ui_hold: bool,
+    pub chart_debug_ui_flick: bool,
+    pub chart_debug_ui_drag: bool,
+    /// 「实时 BPM」：显示最近一次判定的按键时刻的 BPM，括号里是整张谱面的 BPM 范围。
+    pub chart_debug_ui_bpm: bool,
+    /// 「实时 BPM 染色」：把 BPM 与全谱主流 BPM 不同的按键染成按 BPM 区分的深色，并在按键下方标出该 BPM。
+    /// 不依赖「实时 BPM」的文本开关，两者可以各开各的。
+    pub chart_debug_ui_bpm_color: bool,
+    /// 「实时 BPM 染色」的 BPM 文本离按键中心向下多少（谱面坐标，1 约等于画面半高）。
+    pub chart_debug_ui_bpm_text_offset: f32,
+    /// 「实时 BPM 染色」的 BPM 文本字号，与 `Ui::text` 的 size 同单位。
+    pub chart_debug_ui_bpm_text_size: f32,
     pub chart_ratio: f32,
+    pub effect_chart_input: bool,
     pub all_good: bool,
     pub all_bad: bool,
     /// 「落点模拟」（默认关闭）：AUTOPLAY 下长条按下时把落点钉在按键当时的中心，
@@ -144,6 +175,12 @@ pub struct RenderConfig {
     pub challenge_color: ChallengeModeColor,
     pub challenge_rank: u32,
     pub note_scale: f32,
+    /// 按键不透明度：乘在按键的 alpha 上，长按条、贴图、文字一起变。1 = 原样，0 = 完全看不见。
+    pub note_alpha: f32,
+    /// 长按条本体不透明度：只压暗条身，头尾端帽保持原样；曲线 / 扫线 / 旋转式长条整条一起变。
+    pub hold_body_alpha: f32,
+    /// 长按条宽度倍率：整条（条身、头尾与噪域方块）一起加宽。1 = 原样。
+    pub hold_width_scale: f32,
     //pub offset: f32,
     pub particle: bool,
     pub particle_square: bool,
@@ -153,6 +190,34 @@ pub struct RenderConfig {
     pub hit_fx_random_flip_chance: f32,
     /// 打击特效跟随按键旋转：开启时打击特效贴图跟着按键的判定线旋转角一起转
     pub hit_fx_follow_rotation: bool,
+    /// 打击特效大小倍率：叠在资源包与「Rr」的值之上。1 = 原样。
+    pub hit_fx_scale: f32,
+    /// 打击特效不透明度：乘在打击特效颜色的 alpha 上。1 = 原样，0 = 完全看不见。
+    pub hit_fx_alpha: f32,
+    /// 打击特效颜色 · TAP（`#RRGGBB`，留空 = 跟随资源包 / 「打击特效染色」）
+    pub hit_fx_color_tap: String,
+    /// 打击特效颜色 · DRAG（留空 = 跟随资源包 / 「打击特效染色」）
+    pub hit_fx_color_drag: String,
+    /// 打击特效颜色 · HOLD（留空 = 跟随资源包 / 「打击特效染色」）
+    pub hit_fx_color_hold: String,
+    /// 打击特效颜色 · FLICK（留空 = 跟随资源包 / 「打击特效染色」）
+    pub hit_fx_color_flick: String,
+    /// 「正弦轨迹」：按键整体一直上下跳动（纯视觉，不影响判定），轨迹是正弦 `A · sin(ω t + φ)`
+    pub note_bounce: bool,
+    /// 「正弦轨迹」的 A：幅度，世界单位，1.0 = 屏幕半高
+    pub note_bounce_amplitude: f32,
+    /// 「正弦轨迹」的 ω：角频率（rad/s）
+    pub note_bounce_omega: f32,
+    /// 「正弦轨迹」的 φ：相位（弧度）
+    pub note_bounce_phase: f32,
+    /// 「正弦轨迹」的整体绝对值：打开后取 `|sin|`，只朝一个方向跳
+    pub note_bounce_absolute: bool,
+    /// 「卡顿变速」：全谱按固定周期「停一下、再窜一下」，改滚动速度曲线（不是纯视觉）
+    pub stutter_speed: bool,
+    /// 「卡顿变速」的周期（秒）：每段「冻结 + 冲刺」的总长，0.2 = 每秒 5 闪
+    pub stutter_speed_interval: f32,
+    /// 「卡顿变速」每周期里冻结的比例（0~0.99）：前 80% 停住，后 20% 冲刺
+    pub stutter_speed_freeze: f32,
     pub player_avatar: Option<String>,
     pub player_name: String,
     pub player_rks: f32,
@@ -162,6 +227,18 @@ pub struct RenderConfig {
     pub speed: f32,
     pub volume_music: f32,
     pub volume_sfx: f32,
+    /// 「声道设定」· 音乐：左/右声道增益（1 = 原样，0 = 该声道静音，可大于 1 放大）。
+    pub music_left_gain: f32,
+    pub music_right_gain: f32,
+    /// 「声道设定」· 按键音：左/右声道增益（含义同上）。
+    pub sfx_left_gain: f32,
+    pub sfx_right_gain: f32,
+    /// 「分离音轨」：音乐（含结尾曲）与按键音各输出一条音轨，不再混成一条。
+    /// 成片里音轨 0 = 音乐、1 = 按键音；进水 / 受伤音效跟着按键音那条。
+    pub separate_tracks: bool,
+    /// 「立体按键」：按按键判定时的横向位置（-1..1）把打击音偏向对应声道。
+    /// 居中时两侧增益都是 1（与关闭时一致），贴边时另一侧降到 0；只影响成片。
+    pub stereo_hit: bool,
     pub force_limit: bool,
     pub limit_threshold: f32,
     pub loudness_equalization: bool,
@@ -187,11 +264,22 @@ pub struct RenderConfig {
 
     pub render_line: bool,
     pub render_line_extra: bool,
+    pub hide_notes_on_negative_line_alpha: bool,
     pub render_note: bool,
+    /// 「噪域按键」：按键本体改用噪域材质渲染（把每个按键的矩形交给噪域那一趟）。
+    pub noise_note: bool,
+    /// 「噪域按键」的染色：把按键那块噪域方块按按键类型上色（Tap 蓝 / Drag 黄 / Flick 红 /
+    /// Hold 灰蓝），再乘上这颗按键自己的颜色。
+    pub noise_note_tint: bool,
+    /// 「噪域判定线」：判定线本体改用噪域材质渲染（把每条判定线的矩形交给噪域那一趟）。
+    pub noise_line: bool,
+    /// 「噪域判定线」的染色：把判定线那块噪域方块染成这条判定线自己的颜色。
+    pub noise_line_tint: bool,
     pub render_double_hint: bool,
     /// 待判按键：把最近一个将要判定的按键染成 `pending_note_color` 再画一遍，画在噪域之上。
     pub render_pending_note: bool,
     /// 待判按键染色用的 rgb（0~1），默认红色
+    #[serde(with = "crate::color_hex")]
     pub pending_note_color: [f32; 3],
     pub render_ui_pause: bool,
     pub render_ui_name: bool,
@@ -200,6 +288,15 @@ pub struct RenderConfig {
     pub render_ui_score: bool,
     pub render_ui_combo: bool,
     pub render_ui_bar: bool,
+    /// Milthm 界面：只替换游玩界面的 HUD（分数 / 连击 / 曲名 / 难度 / 准确率 / 暂停键 / 顶部细条）。
+    pub render_ui_milthm: bool,
+    /// 颠倒界面 · 谱面：谱面相对屏幕的水平中线镜像（判定线、按键、噪域、打击特效一起）
+    pub flip_chart: bool,
+    /// 颠倒界面 · 界面：分数 / 连击 / 曲名 / 难度等界面元素原地转 180°（位置不变）
+    pub flip_ui: bool,
+    /// 镜像角度：按给定角度（度，自动对 360 取余）镜像谱面；0 表示不镜像。
+    /// 叠加在 `flip_chart` / `flip_x` 之后，判定线、按键、噪域、打击特效与触控判定一起镜像。
+    pub mirror_angle: f32,
     /// 「报应SP」特殊演出：由输入谱面的文件名强制开启（见 `is_baoying_sp_chart`），
     /// 不是配置项 —— 前端不传，配置里写了也会在 `generate_resource` 里按文件名覆盖。
     /// 开启时界面上的分数、连击数、难度与曲名改用 `RetriSP` 资源包里的手绘贴图。
@@ -297,8 +394,118 @@ pub struct RenderConfig {
     /// `to_config()` 把它透传成 `dps::config::Config::rr_sp`；那三项打击特效调试只在它开启时生效。
     pub rr_sp: bool,
     /// 「もぺもぺSP」演出：第一种红（闪）/ 第二种红（长段）的乘算系数 rgb（0~1），乘到背景上
+    #[serde(with = "crate::color_hex")]
     pub mopemope_sp_color_a: [f32; 3],
+    #[serde(with = "crate::color_hex")]
     pub mopemope_sp_color_b: [f32; 3],
+    /// 「Message SP」演出：七趟整屏后处理（万花筒 → 暗角 → 故障 → 光带 → 镜头畸变 → 曝光 → 泛光）+ 方块粒子，
+    /// 由输入谱面的文件名强制开启（见 `is_message_chart`），不是配置项。
+    /// `to_config()` 把它透传成 `dps::config::Config::message_sp_mode`。
+    pub message_sp: bool,
+    /// 「Message SP」演出：贴图来自 `appendant/appendant.message.zip`（不随程序分发），缺包时
+    /// 万花筒与粒子不画、故障退回程序内生成的噪点，其余几趟照旧。
+    /// 「Message SP」随时间变化的量走参考时间轴（关掉就全部用下面的固定值）
+    pub message_timeline: bool,
+    /// 「Message SP」整体平移的秒数（正值 = 演出比音乐晚出现）
+    pub message_time_offset: f64,
+    /// 「Message SP」这个时刻之后连背景图一起藏掉（0 表示不藏）
+    pub message_bg_hide_time: f64,
+    /// 「Message SP」万花筒那一趟
+    pub message_pass_kaleido: bool,
+    /// 「Message SP」暗角那一趟
+    pub message_pass_vignette: bool,
+    /// 「Message SP」故障那一趟
+    pub message_pass_glitch: bool,
+    /// 「Message SP」光带那一趟
+    pub message_pass_band: bool,
+    /// 「Message SP」镜头畸变那一趟
+    pub message_pass_lens: bool,
+    /// 「Message SP」曝光 / 饱和度 / 对比度那一趟
+    pub message_pass_esc: bool,
+    /// 「Message SP」泛光那一趟
+    pub message_pass_bloom: bool,
+    /// 「Message SP」方块粒子那一层
+    pub message_pass_particles: bool,
+    /// 「Message SP」暗角：中心到边缘的过渡宽度
+    pub message_vignette_smoothness: f32,
+    /// 「Message SP」暗角：开始压暗的半径（负值 = 整屏压黑）
+    pub message_vignette_radius: f32,
+    /// 「Message SP」暗角：压暗强度
+    pub message_vignette_darkness: f32,
+    /// 「Message SP」暗角：噪点亮度
+    pub message_vignette_noise: f32,
+    /// 「Message SP」暗角：细横线亮度
+    pub message_vignette_line: f32,
+    /// 「Message SP」暗角：时间轴模式的整体倍率
+    pub message_vignette_strength: f32,
+    /// 「Message SP」镜头畸变：缩放半径（越大越弱）
+    pub message_lens_size: f32,
+    /// 「Message SP」镜头畸变：收敛量（负值向内缩）
+    pub message_lens_convergence: f32,
+    /// 「Message SP」镜头畸变：边缘羽化宽度
+    pub message_lens_edge: f32,
+    /// 「Message SP」镜头畸变：横向宽高比
+    pub message_lens_aspect: f32,
+    /// 「Message SP」故障：位移幅度
+    pub message_glitch_range: f32,
+    /// 「Message SP」故障：时间轴模式的整体倍率
+    pub message_glitch_strength: f32,
+    /// 「Message SP」光带：带宽（1 = 整屏反相）
+    pub message_band_width: f32,
+    /// 「Message SP」光带：带边羽化宽度
+    pub message_band_smoothness: f32,
+    /// 「Message SP」光带：亮度
+    pub message_band_brightness: f32,
+    /// 「Message SP」光带：true 时带是竖的
+    pub message_band_vertical: bool,
+    /// 「Message SP」万花筒：混合比例
+    pub message_kaleido_mix: f32,
+    /// 「Message SP」万花筒：时间轴模式的整体倍率
+    pub message_kaleido_strength: f32,
+    /// 「Message SP」万花筒：彩色贴图的对比度
+    pub message_kaleido_contrast: f32,
+    /// 「Message SP」万花筒：彩色贴图的饱和度
+    pub message_kaleido_saturation: f32,
+    /// 「Message SP」万花筒：色相偏移（0~1 是一整圈）
+    pub message_kaleido_hue: f32,
+    /// 「Message SP」万花筒：中心蒙板半径
+    pub message_kaleido_center: f32,
+    /// 「Message SP」万花筒：中心蒙板羽化宽度
+    pub message_kaleido_smoothness: f32,
+    /// 「Message SP」曝光：亮度
+    pub message_exposure: f32,
+    /// 「Message SP」曝光：饱和度
+    pub message_saturation: f32,
+    /// 「Message SP」曝光：对比度
+    pub message_contrast: f32,
+    /// 「Message SP」泛光：亮度（0 = 不跑这一趟）
+    pub message_bloom_brightness: f32,
+    /// 「Message SP」泛光：时间轴模式的整体倍率
+    pub message_bloom_strength: f32,
+    /// 「Message SP」泛光：合成强度
+    pub message_bloom_intensity: f32,
+    /// 「Message SP」泛光：亮部提取阈值
+    pub message_bloom_threshold: f32,
+    /// 「Message SP」泛光：采样半径
+    pub message_bloom_radius: f32,
+    /// 「Message SP」方块粒子：出场时刻（秒）
+    pub message_particle_start: f64,
+    /// 「Message SP」方块粒子：每个方块的存活秒数
+    pub message_particle_lifetime: f64,
+    /// 「Message SP」方块粒子：每层同时存在的个数
+    pub message_particle_count: u32,
+    /// 「Message SP」方块粒子：边长（按画面高度的一半计）
+    pub message_particle_size: f32,
+    /// 「Message SP」方块粒子：上飘速度（同上，每秒）
+    pub message_particle_speed: f32,
+    /// 「Message SP」方块粒子：这个高度以上的部分淡出（0 = 底边、1 = 顶边）
+    pub message_particle_hide_y: f32,
+    /// 「Message SP」方块粒子：淡出边界的羽化宽度
+    pub message_particle_hide_smoothness: f32,
+    /// 「Message SP」方块粒子：是否加一圈低透明光晕
+    pub message_particle_glow: bool,
+    /// 「Message SP」方块粒子：整体透明度
+    pub message_particle_opacity: f32,
     /// 「雪降SP」特殊演出：由输入谱面的文件名强制开启（见 `is_xuejiang_sp_chart`），
     /// 不是配置项 —— 前端不传，配置文件里写了也会在 `generate_resource` 里按文件名覆盖。
     /// `to_config()` 把它透传成 `dps::config::Config::xuejiang_sp_mode`。
@@ -341,7 +548,7 @@ pub struct RenderConfig {
     pub render_bg_dim: bool,
     /// 「纯色背景」：给了颜色就不画谱面背景贴图，整屏直接铺这一个颜色（rgb，0~1）。
     /// `None`（默认）= 照旧画背景图；界面上留空即关。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::color_hex::option")]
     pub solid_bg: Option<[f32; 3]>,
     /// 「背景暗淡」：黑色遮罩的不透明度（0~1）。作为渲染参数时会**覆盖**谱面信息里的同名值。
     pub background_dim: f32,
@@ -355,7 +562,8 @@ pub struct RenderConfig {
     pub force_aspect_ratio: bool,
     /// 「折叠式入场」：按键的入场动画改成折叠式
     pub fold_animation: bool,
-    /// 「画面宽高比」：宽 ÷ 高（默认 16:9 ≈ 1.7777778）
+    /// 「画面宽高比」：宽 ÷ 高（默认 16:9 ≈ 1.7777778）。
+    /// `to_config()` 把它包成引擎的 `aspect_ratio: Some(..)`（覆盖谱面信息里的比例；`None` = 用谱面自己的）
     pub aspect_ratio: f32,
     /// 「音符统一缩放」
     pub note_uniform_scale: bool,
@@ -367,13 +575,18 @@ pub struct RenderConfig {
     pub hold_particle_interval_ratio: f32,
     /// 「判定线长度」（默认 6）
     pub line_length: f32,
+    /// 「判定线粗细倍率」：线段判定线的粗细倍数（1 = 原样）
+    pub line_thickness_scale: f32,
+    /// 「判定线不透明度」：判定线整体的 alpha 倍率（1 = 皮肤原样，0 = 不画）
+    pub line_alpha: f32,
     /// 「总分」（默认 1000000）
     pub score_total: u32,
     /// 「预览开始时间」（秒，默认 0）
     pub preview_start: f64,
     /// 「预览结束时间」（秒，默认 0 = 到谱面结尾）
     pub preview_end: f64,
-    /// 「谱面偏移」（**秒**，界面上按毫秒编辑，默认 0）；渲染时与谱面文件自身的偏移相加
+    /// 「谱面偏移」（**秒**，界面上按毫秒编辑，默认 0）；渲染时与谱面文件自身的偏移相加。
+    /// 只走谱面信息（`ChartInfo.offset`）通道，`to_config()` 不写进引擎配置 —— 否则引擎会把两边相加
     pub offset: f64,
 
     pub render_block_area: bool,
@@ -431,23 +644,101 @@ pub struct RenderConfig {
     pub water_sfx_volume: f32,
     /// 受伤 / 死亡音效的并发上限（1~512）。默认 `500.`。
     pub water_sfx_max: f32,
+    /// 「谱面进岩浆」总开关（高级 → 更多）：打击按键时在谱面上方留下一块岩浆，岩浆往下蔓延
+    /// 并下落，碰到岩浆的按键开始灼烧掉血。默认关闭。
+    pub lava_fall: bool,
+    /// 岩浆块的不透明度（0~1）。默认 `0.85`。
+    pub lava_opacity: f32,
+    /// 岩浆往下蔓延 / 下落的速度，单位「屏幕高 / 秒」。默认 `0.12`。
+    pub lava_flow_speed: f32,
+    /// 岩浆块的半宽（屏幕宽的一半 = `1.`）。默认 `0.12`。
+    pub lava_blob_size: f32,
+    /// 岩浆块长满之后的长度（屏幕高的几分之几）。默认 `0.35`。
+    pub lava_length: f32,
+    /// 每个按键的血量（点）。碰到岩浆后按下面的节奏持续掉血，归零即「烧死」。默认 `1.`。
+    pub lava_hp: f32,
+    /// 碰到岩浆之后要累计灼烧多久才开始掉血（秒）。默认 `1.`。
+    pub lava_burn_delay: f32,
+    /// 每次灼烧扣血的血量（点）。默认 `1.`。
+    pub lava_damage: f32,
+    /// 两次灼烧扣血之间的间隔（秒）。默认 `1.`。
+    pub lava_damage_interval: f32,
+    /// 按键烧死后「常红 + 倾斜 + 淡出」持续多久（秒），之后彻底消失。默认 `0.5`。
+    pub lava_death_time: f32,
+    /// 按键烧死瞬间喷出的白色粒子数量。默认 `8.`。
+    pub lava_death_particles: f32,
+    /// 灼烧 / 烧死音效的音量（0~1）。默认 `0.5`。
+    pub lava_sfx_volume: f32,
+    /// 灼烧音效的并发上限（1~512）。默认 `500.`。
+    pub lava_sfx_max: f32,
+    /// 「噪域颜色」：简化噪域的颜色，默认 `#E61A1A`
+    #[serde(with = "crate::color_hex")]
     pub block_area_color: [f32; 3],
     /// 「噪域颜色」：普通（完整）噪域的颜色，只取它的**色相**去整体旋转官方配色
-    ///（饱和度与明度保持官方值）；默认纯红 ⇒ 旋转 0 ⇒ 与改动前逐位一致
+    ///（饱和度与明度保持官方值）；默认 `#E61A1A` ⇒ 旋转 0 ⇒ 与改动前逐位一致
+    #[serde(with = "crate::color_hex")]
     pub block_area_normal_color: [f32; 3],
+    #[serde(with = "crate::color_hex")]
     pub simplified_block_area_text_color: [f32; 3],
+    #[serde(with = "crate::color_hex")]
     pub simplified_block_area_text_pale_color: [f32; 3],
     pub block_area_alpha: f32,
+    pub block_area_reveal: bool,
+    pub block_area_reveal_cutouts: bool,
+    pub block_area_reveal_outline: bool,
+    pub block_area_reveal_alpha: f32,
+    /// 「激活性对调」：把噪域「已生效 / 未生效」两种画法互换。
+    pub block_area_swap_activation: bool,
+    pub block_area_draw_on_top: bool,
+    pub block_area_ignore_skin: bool,
     pub block_area_density: f32,
     /// 「噪域火花」：完整噪域里那层火花点阵（默认开）
     pub block_area_spark: bool,
     pub block_area_noise_blotch: bool,
     pub block_area_displace_strength: f32,
+    /// 「取色半径」：噪域从周围取色时把取色点再推开的倍数（默认 1.0 = 官方行为）
+    pub block_area_color_radius: f32,
+    /// 「背景混入」：填充里露出底下画面的比例（默认 0.667 = 官方行为，0 = 纯填充色）
+    pub block_area_fill_strength: f32,
     pub block_area_pixel_scale: f32,
     pub block_area_displace_speed: f32,
     pub block_area_noise_radius: f32,
     pub block_area_noise_smoothness: f32,
     pub block_area_edge_noise: f32,
+    /// 「边界不透明度」：噪域外圈描边的 alpha（默认 0.8 = 官方）
+    pub block_area_edge_opacity: f32,
+    /// 「边界颜色」：噪域描边的颜色；`None` = 官方描边色（跟着「噪域颜色」的色相走）
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::color_hex::option")]
+    pub block_area_edge_color: Option<[f32; 3]>,
+    /// 「辉光强度」：描边外侧那圈辉光的强度（默认 0.8 = 官方）
+    pub block_area_glow_intensity: f32,
+    /// 「辉光颜色」：辉光的颜色；`None` = 官方辉光色
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::color_hex::option")]
+    pub block_area_glow_color: Option<[f32; 3]>,
+    /// 「流光速度」：噪域表面那道光扫过的速度（默认 37.9 = 官方，0 = 关掉）
+    pub block_area_shine_speed: f32,
+    /// 「流光亮度」：流光叠在噪域上的亮度（默认 0.12 = 官方）
+    pub block_area_shine_brightness: f32,
+    /// 「未激活不透明度」：还没到生效时间的噪域块的 alpha（默认 0.4 = 官方）
+    pub block_area_disabled_opacity: f32,
+    /// 「取色模糊」：场景快照的模糊半径（单位快照纹素，默认 0 = 官方单点取色）
+    pub block_area_color_blur: f32,
+    /// 「噪点演化速度」：噪声图案本身的变化速度（默认 0.03 = 官方，0 = 静止）
+    pub block_area_noise_evo_speed: f32,
+    /// 「火花颜色」：火花点阵的颜色；`None` = 官方火花色
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::color_hex::option")]
+    pub block_area_spark_color: Option<[f32; 3]>,
+    /// 「火花强度」：火花点阵的密度 / 亮度（默认 5.69 = 官方）
+    pub block_area_spark_opacity: f32,
+    /// 「火花抖动」：火花点阵沿噪声位移的幅度（默认 0.2 = 官方）
+    pub block_area_spark_hue_shift: f32,
+    /// 「火花位移」：火花采样噪声的缩放（默认 2.39 = 官方）
+    pub block_area_spark_displace: f32,
+    /// 「噪域色调」：噪域自身的染色；`None` = 官方红
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::color_hex::option")]
+    pub block_area_noise_tint: Option<[f32; 3]>,
+    /// 「明暗对比」：填充里噪声阴影的浓度（默认 0.411 = 官方，0 = 纯色填充）
+    pub block_area_displace_blend: f32,
     pub direct_block_hollow: bool,
     /// 「噪域扭曲」：关掉后噪域不扭曲（填充位移与边缘破碎归零），只剩纯色/场景快照 + 透明度
     pub block_area_distort: bool,
@@ -461,6 +752,7 @@ pub struct RenderConfig {
     pub judge_range_time: f64,
     pub judge_range_fade_time: f64,
     pub judge_range_alpha: f32,
+    #[serde(with = "crate::color_hex")]
     pub judge_range_color: [f32; 3],
     /// 判定范围与噪域重合的部分是否让给噪域（官方行为 = 开）
     pub judge_range_noise_occlusion: bool,
@@ -505,6 +797,32 @@ pub struct RenderConfig {
     pub fixed_lane_hold_length: bool,
     /// 「定轨谱面」是否启用单侧第 3 条轨道：关掉时排不下的按键会叠在最近的轨道上
     pub fixed_lane_third: bool,
+    /// 「旋转式谱面」：把所有按键钉在以屏幕中心为圆心的圆周上，一条穿过圆心的判定线以固定角速度扫过按键
+    /// （见 dps 的 `core::rotary`）。与其它谱面修改互斥，谱面文件不受影响，默认关闭。
+    pub rotary_chart: bool,
+    /// 「旋转式谱面」扫描角速度（度/秒）：正数逆时针、负数顺时针
+    pub rotary_chart_speed: f64,
+    /// 「旋转式谱面」圆半径（世界单位，`1` 是半个屏宽）
+    pub rotary_chart_radius: f32,
+    /// 「旋转式谱面」是否让同一时刻的按键完全重叠：关掉时沿半径方向按层错开
+    pub rotary_chart_overlap: bool,
+    /// 「旋转式谱面」沿半径方向的层间距（世界单位）：判定时刻太近的按键靠它错开
+    pub rotary_chart_offset: f32,
+    /// 长按条身是否贴着圆周画成弧。
+    pub rotary_chart_arc: bool,
+    /// 「扫线式谱面」：按键留在原横坐标上，一条横贯屏幕的判定线沿纵向来回扫过它们，扫到某颗按键的纵坐标时
+    /// 正好是它的判定时刻（见 dps 的 `core::sweep`）。与其它谱面修改互斥，默认关闭。
+    pub sweep_chart: bool,
+    /// 「扫线式谱面」扫动速度（屏幕高度/秒）：越大扫得越快、屏幕上同时看到的按键越少
+    pub sweep_chart_speed: f32,
+    /// 「扫线式谱面」安全区：折返处离上下屏幕边的距离（占屏幕高度的比例），两条界线半透明画出来
+    pub sweep_chart_safe: f32,
+    /// 「扫线式谱面」浮现结束（＝可见范围）：判定前多少趟完全显现，占一趟的比例（0.4 = 四成）
+    pub sweep_chart_window: f32,
+    /// 「扫线式谱面」浮现开始：判定前多少趟开始从全透明淡入（0.5 = 半趟前）
+    pub sweep_chart_fade: f32,
+    /// 「扫线式谱面」未轮到这一趟的按键（提前露出、属于另一个扫向的）的不透明度（1 = 不透明，0.5 = 半透明）
+    pub sweep_chart_early_alpha: f32,
     /// 「谱面修改 · 按键替换」：按下面四组映射把按键换成另一种键型，四种源键型各自独立，默认关闭
     pub chart_mod_replace: bool,
     /// 按键替换：`TAP` 换成哪种键型（`tap` / `drag` / `hold` / `flick`，换成它自己等于不动）
@@ -587,6 +905,9 @@ impl RenderConfig {
     pub fn clear_chart_mods(&mut self) {
         self.pure_config_chart = false;
         self.fixed_lane_chart = false;
+        self.rotary_chart = false;
+        self.rotary_chart_arc = true;
+        self.sweep_chart = false;
         self.chart_mod_replace = false;
         self.chart_mod_random = false;
         self.chart_mod_fixed_speed = false;
@@ -600,268 +921,78 @@ impl RenderConfig {
         self.chart_mod_order.clear();
     }
 
+    /// `RenderConfig` 与引擎 `Config` 同名字段直接对拷，只有这几处键名不同。
+    const CONFIG_ALIASES: [(&str, &str); 6] = [
+        ("renderLoading", "enterAnimation"),
+        ("baoyingSp", "baoyingSpMode"),
+        ("jingluanSp", "jingluanSpMode"),
+        ("mopemopeSp", "mopemopeSpMode"),
+        ("messageSp", "messageSpMode"),
+        ("xuejiangSp", "xuejiangSpMode"),
+    ];
+
+    /// 只走**谱面信息**（`ChartInfo`）通道、不写进引擎配置的键。
+    ///
+    /// `offset` 在 dps 里是 `ChartInfo.offset`：`RenderView` / `BatchView` 的 `buildParams()` 会把它
+    /// 从配置覆盖进 `info`（见 `src/config/chartSide.ts`），而引擎的播放时间戳算的是
+    /// `chart.offset + info.offset + config.offset` —— 这里再写一份就会**叠加两次**。
+    const CONFIG_INFO_ONLY: [&str; 1] = ["offset"];
+
     pub fn to_config(&self) -> Config {
-        Config {
-            aggressive_chart: self.aggressive_chart,
-            aggressive_note: self.aggressive_note,
-            aggressive_particle: self.aggressive_particle,
-            challenge_color: self.challenge_color.clone(),
-            challenge_rank: self.challenge_rank,
-            enter_animation: self.render_loading,
-            fxaa: self.fxaa,
-            note_scale: self.note_scale,
-            //offset: self.offset,
-            particle: self.particle,
-            particle_square: self.particle_square,
-            hit_fx_random_flip: self.hit_fx_random_flip,
-            hit_fx_random_flip_chance: self.hit_fx_random_flip_chance,
-            hit_fx_follow_rotation: self.hit_fx_follow_rotation,
-            player_name: self.player_name.clone(),
-            player_rks: self.player_rks,
-            sample_count: self.sample_count,
-            res_pack_path: self.res_pack_path.clone(),
-            speed: self.speed,
-            volume_music: self.volume_music,
-            volume_sfx: self.volume_sfx,
-            chart_debug_line: self.chart_debug_line,
-            chart_debug_line_fields: self.chart_debug_line_fields.clone(),
-            chart_debug_note: self.chart_debug_note,
-            chart_debug_note_fields: self.chart_debug_note_fields.clone(),
-            chart_ratio: self.chart_ratio,
-            all_good: self.all_good,
-            all_bad: self.all_bad,
-            touch_sim: self.touch_sim,
-            touch_sim_width: self.touch_sim_width,
-            watermark: self.watermark.clone(),
-            notecolor: self.notecolor.clone(),
-            rr_hit_fx_color: self.rr_hit_fx_color.clone(),
-            rr_hit_fx_scale: self.rr_hit_fx_scale,
-            rr_hit_fx_speed: self.rr_hit_fx_speed,
-            hitcolor: self.hitcolor.clone(),
-            linecolor: self.linecolor.clone(),
-            roman: self.roman,
-            chinese: self.chinese,
-            combo: self.combo.clone(),
-            lvl: self.lvl,
-            diff: self.diff.clone(),
-            difficulty: self.difficulty.clone(),
-            judge_offset: self.judge_offset,
-
-            render_line: self.render_line,
-            render_line_extra: self.render_line_extra,
-            render_note: self.render_note,
-            render_double_hint: self.render_double_hint,
-            render_pending_note: self.render_pending_note,
-            pending_note_color: self.pending_note_color,
-            render_ui_pause: self.render_ui_pause,
-            render_ui_name: self.render_ui_name,
-            render_ui_level: self.render_ui_level,
-            render_ui_difficulty: self.render_ui_difficulty,
-            render_ui_score: self.render_ui_score,
-            render_ui_combo: self.render_ui_combo,
-            render_ui_bar: self.render_ui_bar,
-            baoying_sp_mode: self.baoying_sp,
-            baoying_sp_wow_height: self.baoying_sp_wow_height,
-            baoying_sp_wow_offset_x: self.baoying_sp_wow_offset_x,
-            baoying_sp_wow_offset_y: self.baoying_sp_wow_offset_y,
-            baoying_sp_title_height: self.baoying_sp_title_height,
-            baoying_sp_title_offset_x: self.baoying_sp_title_offset_x,
-            baoying_sp_title_offset_y: self.baoying_sp_title_offset_y,
-            baoying_sp_score_offset_x: self.baoying_sp_score_offset_x,
-            baoying_sp_score_offset_y: self.baoying_sp_score_offset_y,
-            baoying_sp_score_height: self.baoying_sp_score_height,
-            baoying_sp_score_gap: self.baoying_sp_score_gap,
-            baoying_sp_score_squeeze: self.baoying_sp_score_squeeze,
-            baoying_sp_combo_offset_x: self.baoying_sp_combo_offset_x,
-            baoying_sp_combo_offset_y: self.baoying_sp_combo_offset_y,
-            baoying_sp_combo_height: self.baoying_sp_combo_height,
-            baoying_sp_combo_gap: self.baoying_sp_combo_gap,
-            baoying_sp_combo_squeeze: self.baoying_sp_combo_squeeze,
-            baoying_sp_combo_label_height: self.baoying_sp_combo_label_height,
-            baoying_sp_combo_label_offset_x: self.baoying_sp_combo_label_offset_x,
-            baoying_sp_combo_label_offset: self.baoying_sp_combo_label_offset,
-            baoying_sp_diff_height: self.baoying_sp_diff_height,
-            baoying_sp_diff_gap_sp_lv: self.baoying_sp_diff_gap_sp_lv,
-            baoying_sp_diff_gap_lv_question: self.baoying_sp_diff_gap_lv_question,
-            baoying_sp_diff_squeeze: self.baoying_sp_diff_squeeze,
-            baoying_sp_diff_offset_x: self.baoying_sp_diff_offset_x,
-            baoying_sp_diff_offset_y: self.baoying_sp_diff_offset_y,
-            baoying_sp_digits_rtl: self.baoying_sp_digits_rtl,
-            baoying_sp_hit_fx_scale: self.baoying_sp_hit_fx_scale,
-            baoying_sp_hit_fx_rotate: self.baoying_sp_hit_fx_rotate,
-            baoying_sp_particle_count: self.baoying_sp_particle_count,
-            jingluan_sp_mode: self.jingluan_sp,
-            jingluan_sp_chan_height: self.jingluan_sp_chan_height,
-            jingluan_sp_chan_offset_y: self.jingluan_sp_chan_offset_y,
-            jingluan_sp_chan_fade_in: self.jingluan_sp_chan_fade_in,
-            jingluan_sp_chan_fade_out: self.jingluan_sp_chan_fade_out,
-            jingluan_sp_guang_height: self.jingluan_sp_guang_height,
-            jingluan_sp_guang_offset_y: self.jingluan_sp_guang_offset_y,
-            jingluan_sp_guang_fade_in: self.jingluan_sp_guang_fade_in,
-            jingluan_sp_guang_fade_out: self.jingluan_sp_guang_fade_out,
-            jingluan_sp_mopemope_height: self.jingluan_sp_mopemope_height,
-            jingluan_sp_mopemope_offset_y: self.jingluan_sp_mopemope_offset_y,
-            jingluan_sp_mopemope_fade_in: self.jingluan_sp_mopemope_fade_in,
-            jingluan_sp_mopemope_fade_out: self.jingluan_sp_mopemope_fade_out,
-            jingluan_sp_dim: self.jingluan_sp_dim,
-            qzkago_sp: self.qzkago_sp,
-            qzkago_sp_start: self.qzkago_sp_start,
-            qzkago_sp_white_in: self.qzkago_sp_white_in,
-            qzkago_sp_white_out: self.qzkago_sp_white_out,
-            clock_paradox_sp: self.clock_paradox_sp,
-            clock_paradox_sp_scale: self.clock_paradox_sp_scale,
-            clock_paradox_sp_offset_x: self.clock_paradox_sp_offset_x,
-            clock_paradox_sp_offset_y: self.clock_paradox_sp_offset_y,
-            clock_paradox_sp_flash1_on: self.clock_paradox_sp_flash1_on,
-            clock_paradox_sp_flash2_on: self.clock_paradox_sp_flash2_on,
-            clock_paradox_sp_flash3_on: self.clock_paradox_sp_flash3_on,
-            clock_paradox_sp_flash4_on: self.clock_paradox_sp_flash4_on,
-            clock_paradox_sp_flash1_fade: self.clock_paradox_sp_flash1_fade,
-            clock_paradox_sp_flash2_fade: self.clock_paradox_sp_flash2_fade,
-            clock_paradox_sp_flash3_fade: self.clock_paradox_sp_flash3_fade,
-            clock_paradox_sp_flash4_fade: self.clock_paradox_sp_flash4_fade,
-            mopemope_sp_mode: self.mopemope_sp,
-            rr_sp: self.rr_sp,
-            mopemope_sp_color_a: self.mopemope_sp_color_a,
-            mopemope_sp_color_b: self.mopemope_sp_color_b,
-            xuejiang_sp_mode: self.xuejiang_sp,
-            xuejiang_sp_fake_notes: self.xuejiang_sp_fake_notes,
-            xuejiang_sp_fake_bar_seconds: self.xuejiang_sp_fake_bar_seconds,
-            xuejiang_sp_burst_combo: self.xuejiang_sp_burst_combo,
-            xuejiang_sp_roll_scale: self.xuejiang_sp_roll_scale,
-            xuejiang_sp_diff_fake: self.xuejiang_sp_diff_fake.clone(),
-            xuejiang_sp_diff_real: self.xuejiang_sp_diff_real.clone(),
-            xuejiang_sp_volume_percentile: self.xuejiang_sp_volume_percentile,
-            xuejiang_sp_volume_gamma: self.xuejiang_sp_volume_gamma,
-            xuejiang_sp_volume_smooth: self.xuejiang_sp_volume_smooth,
-            xuejiang_sp_face_hit_start: self.xuejiang_sp_face_hit_start,
-            xuejiang_sp_face_period: self.xuejiang_sp_face_period,
-            xuejiang_sp_face_rounds: self.xuejiang_sp_face_rounds,
-            xuejiang_sp_face_lead_show: self.xuejiang_sp_face_lead_show,
-            xuejiang_sp_face_lead_roll: self.xuejiang_sp_face_lead_roll,
-            xuejiang_sp_face_text_show: self.xuejiang_sp_face_text_show.clone(),
-            xuejiang_sp_face_text_roll: self.xuejiang_sp_face_text_roll.clone(),
-            xuejiang_sp_face_text_hit: self.xuejiang_sp_face_text_hit.clone(),
-            render_bg: self.render_bg,
-            render_bg_dim: self.render_bg_dim,
-            solid_bg: self.solid_bg,
-            render_block_area: self.render_block_area,
-            simplified_block_area: self.simplified_block_area,
-            block_area_hover: self.block_area_hover,
-            block_area_hover_radius: self.block_area_hover_radius,
-            simplified_block_area_text: self.simplified_block_area_text,
-            block_area_reuse: self.block_area_reuse,
-            block_area_force_position: self.block_area_force_position,
-            block_area_force_height: self.block_area_force_height,
-            block_area_force_width: self.block_area_force_width,
-            block_area_force_show: self.block_area_force_show,
-            block_area_force_time: self.block_area_force_time,
-            block_area_force_delay: self.block_area_force_delay,
-            block_area_force_invert: self.block_area_force_invert,
-            block_area_force_keep_noise: self.block_area_force_keep_noise,
-            block_area_lava: self.block_area_lava,
-            water_screen: self.water_screen,
-            water_opacity: self.water_opacity,
-            water_flow_speed: self.water_flow_speed,
-            water_cell_scale: self.water_cell_scale,
-            water_hp: self.water_hp,
-            water_drown_delay: self.water_drown_delay,
-            water_damage: self.water_damage,
-            water_damage_interval: self.water_damage_interval,
-            water_death_time: self.water_death_time,
-            water_death_particles: self.water_death_particles,
-            water_sfx_volume: self.water_sfx_volume,
-            water_sfx_max: self.water_sfx_max,
-            block_area_color: self.block_area_color,
-            block_area_normal_color: self.block_area_normal_color,
-            simplified_block_area_text_color: self.simplified_block_area_text_color,
-            simplified_block_area_text_pale_color: self.simplified_block_area_text_pale_color,
-            block_area_alpha: self.block_area_alpha,
-            block_area_density: self.block_area_density,
-            block_area_spark: self.block_area_spark,
-            block_area_noise_blotch: self.block_area_noise_blotch,
-            block_area_displace_strength: self.block_area_displace_strength,
-            block_area_pixel_scale: self.block_area_pixel_scale,
-        block_area_displace_speed: self.block_area_displace_speed,
-        block_area_noise_radius: self.block_area_noise_radius,
-        block_area_noise_smoothness: self.block_area_noise_smoothness,
-        block_area_edge_noise: self.block_area_edge_noise,
-            direct_block_hollow: self.direct_block_hollow,
-            block_area_distort: self.block_area_distort,
-            render_judge_range: self.render_judge_range,
-            judge_range_width: self.judge_range_width,
-            judge_range_width_flick: self.judge_range_width_flick,
-            judge_range_length: self.judge_range_length,
-            judge_range_time: self.judge_range_time,
-            judge_range_fade_time: self.judge_range_fade_time,
-            judge_range_alpha: self.judge_range_alpha,
-            judge_range_color: self.judge_range_color,
-            judge_range_noise_occlusion: self.judge_range_noise_occlusion,
-            preserve_framebuffer: self.preserve_framebuffer,
-            render_extra: self.render_extra,
-            pure_config_chart: self.pure_config_chart,
-            pure_config_chart_line_y: self.pure_config_chart_line_y,
-            pure_config_chart_speed: self.pure_config_chart_speed,
-            pure_config_chart_side_lines: self.pure_config_chart_side_lines,
-            pure_config_chart_side_x: self.pure_config_chart_side_x,
-            pure_config_chart_angle: self.pure_config_chart_angle,
-            pure_config_chart_noise: self.pure_config_chart_noise,
-            pure_config_chart_noise_height: self.pure_config_chart_noise_height,
-            pure_config_chart_noise_width: self.pure_config_chart_noise_width,
-            pure_config_chart_noise_time: self.pure_config_chart_noise_time,
-            pure_config_chart_noise_delay: self.pure_config_chart_noise_delay,
-            fixed_lane_chart: self.fixed_lane_chart,
-            fixed_lane_gap: self.fixed_lane_gap,
-            fixed_lane_speed: self.fixed_lane_speed,
-            fixed_lane_line_y: self.fixed_lane_line_y,
-            fixed_lane_interval: self.fixed_lane_interval,
-            fixed_lane_hold_length: self.fixed_lane_hold_length,
-            fixed_lane_third: self.fixed_lane_third,
-            chart_mod_replace: self.chart_mod_replace,
-            chart_mod_replace_tap: self.chart_mod_replace_tap.clone(),
-            chart_mod_replace_drag: self.chart_mod_replace_drag.clone(),
-            chart_mod_replace_hold: self.chart_mod_replace_hold.clone(),
-            chart_mod_replace_flick: self.chart_mod_replace_flick.clone(),
-            chart_mod_random: self.chart_mod_random,
-            chart_mod_random_speed: self.chart_mod_random_speed,
-            chart_mod_random_speed_min: self.chart_mod_random_speed_min,
-            chart_mod_random_speed_max: self.chart_mod_random_speed_max,
-            chart_mod_fixed_speed: self.chart_mod_fixed_speed,
-            chart_mod_fixed_speed_value: self.chart_mod_fixed_speed_value,
-            chart_mod_spread_hold: self.chart_mod_spread_hold,
-            chart_mod_spread_hold_note_type: self.chart_mod_spread_hold_note_type.clone(),
-            chart_mod_spread_hold_interval: self.chart_mod_spread_hold_interval,
-            chart_mod_extend_hold: self.chart_mod_extend_hold,
-            chart_mod_extend_hold_blank: self.chart_mod_extend_hold_blank,
-            chart_mod_copy: self.chart_mod_copy,
-            chart_mod_copy_times: self.chart_mod_copy_times,
-            chart_mod_copy_offset: self.chart_mod_copy_offset,
-            chart_mod_random_pos: self.chart_mod_random_pos,
-            chart_mod_random_pos_range: self.chart_mod_random_pos_range,
-            chart_mod_arrange: self.chart_mod_arrange,
-            chart_mod_arrange_gap: self.chart_mod_arrange_gap,
-            chart_mod_arrange_line_y: self.chart_mod_arrange_line_y,
-            chart_mod_arrange_speed: self.chart_mod_arrange_speed,
-            chart_mod_order: self.chart_mod_order.clone(),
-            chart_mod_hide: self.chart_mod_hide,
-            chart_mod_force_tween: self.chart_mod_force_tween,
-            bg_blurriness: self.bg_blurriness,
-
-            max_particles: self.max_particles,
-            play_start_time: self.play_start_time,
-            play_end_time: self.play_end_time,
-
-            fade: self.fade,
-            alpha_tint: self.alpha_tint,
-            ..Default::default()
+        let mut value = serde_json::to_value(self).expect("渲染配置序列化");
+        let map = value.as_object_mut().expect("渲染配置是对象");
+        for (from, to) in Self::CONFIG_ALIASES {
+            if let Some(it) = map.remove(from) {
+                map.insert(to.to_string(), it);
+            }
         }
+        for key in Self::CONFIG_INFO_ONLY {
+            map.remove(key);
+        }
+        // 颜色在 `RenderConfig` 里序列化成 `#RRGGBB`，引擎要的是 `[r, g, b]`；直接取内存里的
+        // 三分量，别绕十六进制（8 位量化会把默认值的小数改掉）
+        for (key, rgb) in [
+            ("pendingNoteColor", self.pending_note_color),
+            ("mopemopeSpColorA", self.mopemope_sp_color_a),
+            ("mopemopeSpColorB", self.mopemope_sp_color_b),
+            ("blockAreaColor", self.block_area_color),
+            ("blockAreaNormalColor", self.block_area_normal_color),
+            ("simplifiedBlockAreaTextColor", self.simplified_block_area_text_color),
+            (
+                "simplifiedBlockAreaTextPaleColor",
+                self.simplified_block_area_text_pale_color,
+            ),
+            ("judgeRangeColor", self.judge_range_color),
+        ] {
+            map.insert(key.to_string(), serde_json::to_value(rgb).expect("颜色序列化"));
+        }
+        map.insert(
+            "solidBg".to_string(),
+            serde_json::to_value(self.solid_bg).expect("颜色序列化"),
+        );
+        // 这四个是可空的噪域颜色：`None` 要原样传成 `null`（引擎拿它当「没设过」）
+        for (key, rgb) in [
+            ("blockAreaEdgeColor", self.block_area_edge_color),
+            ("blockAreaGlowColor", self.block_area_glow_color),
+            ("blockAreaSparkColor", self.block_area_spark_color),
+            ("blockAreaNoiseTint", self.block_area_noise_tint),
+        ] {
+            map.insert(key.to_string(), serde_json::to_value(rgb).expect("颜色序列化"));
+        }
+        // 同名字段类型一致；引擎侧的 `#[serde(default)]` 负责补上它独有的键
+        serde_json::from_value(value).expect("渲染配置转引擎配置")
     }
+
 }
 
 impl Default for RenderConfig {
     fn default() -> Self {
+        // 八套演出（雪降 / 报应 / 痉挛 / QZKAGO / Clock Paradox / もぺもぺ / Message / Rr）的参数默认值
+        // 以 `assets/chart-animation.toml` 为唯一来源，这里只照抄，不再各写一份。
+        let base = dps::config::Config::default();
         Self {
             resolution: (1920, 1080),
+            render_scale: 1.0,
             ending_length: 0.0,
             render_loading: false,
             hires: false,
@@ -882,11 +1013,28 @@ impl Default for RenderConfig {
             challenge_rank: 52,
             fxaa: false,
             note_scale: 1.0,
+            note_alpha: 1.0,
+            hold_body_alpha: 1.0,
+            hold_width_scale: 1.0,
             particle: true,
             particle_square: true,
             hit_fx_random_flip: false,
             hit_fx_random_flip_chance: 0.5,
             hit_fx_follow_rotation: false,
+            hit_fx_scale: 1.0,
+            hit_fx_alpha: 1.0,
+            hit_fx_color_tap: "".to_string(),
+            hit_fx_color_drag: "".to_string(),
+            hit_fx_color_hold: "".to_string(),
+            hit_fx_color_flick: "".to_string(),
+            note_bounce: false,
+            note_bounce_amplitude: 0.05,
+            note_bounce_omega: 12.566,
+            note_bounce_phase: 0.,
+            note_bounce_absolute: false,
+            stutter_speed: false,
+            stutter_speed_interval: 0.2,
+            stutter_speed_freeze: 0.8,
             player_name: "DaogeMM".to_string(),
             player_rks: 17.0,
             sample_count: 8,
@@ -894,6 +1042,12 @@ impl Default for RenderConfig {
             speed: 1.0,
             volume_music: 0.5,
             volume_sfx: 0.4,
+            music_left_gain: 1.0,
+            music_right_gain: 1.0,
+            sfx_left_gain: 1.0,
+            sfx_right_gain: 1.0,
+            separate_tracks: false,
+            stereo_hit: false,
             force_limit: true,
             limit_threshold: 0.5,
             loudness_equalization: false,
@@ -902,16 +1056,31 @@ impl Default for RenderConfig {
             chart_debug_line_fields: "id,parent,height,ulp,z,aui,anchor,kind".to_owned(),
             chart_debug_note: 0.0,
             chart_debug_note_fields: "line,time,height,base,speed,above,fake,angle".to_owned(),
+            chart_debug_ui: false,
+            chart_debug_ui_anchor_x: 0.0,
+            chart_debug_ui_anchor_y: -0.75,
+            chart_debug_ui_size: 0.9,
+            chart_debug_ui_alpha: 1.0,
+            chart_debug_ui_note_count: true,
+            chart_debug_ui_tap: false,
+            chart_debug_ui_hold: false,
+            chart_debug_ui_flick: false,
+            chart_debug_ui_drag: false,
+            chart_debug_ui_bpm: false,
+            chart_debug_ui_bpm_color: false,
+            chart_debug_ui_bpm_text_offset: 0.04,
+            chart_debug_ui_bpm_text_size: 0.4,
             chart_ratio: 1.0,
+            effect_chart_input: false,
             all_good: false,
             all_bad: false,
             touch_sim: false,
             touch_sim_width: 0.12,
             watermark: "".to_string(),
             notecolor: "".to_string(),
-            rr_hit_fx_color: "#FBA373".to_string(),
-            rr_hit_fx_scale: 1.,
-            rr_hit_fx_speed: 1.,
+            rr_hit_fx_color: base.rr_hit_fx_color.clone(),
+            rr_hit_fx_scale: base.rr_hit_fx_scale,
+            rr_hit_fx_speed: base.rr_hit_fx_speed,
             hitcolor: "".to_string(),
             linecolor: "".to_string(),
             roman: false,
@@ -926,7 +1095,12 @@ impl Default for RenderConfig {
 
             render_line: true,
             render_line_extra: true,
+            hide_notes_on_negative_line_alpha: true,
             render_note: true,
+            noise_note: false,
+            noise_note_tint: false,
+            noise_line: false,
+            noise_line_tint: false,
             render_double_hint: true,
             render_pending_note: false,
             pending_note_color: [1., 0.18, 0.18],
@@ -937,88 +1111,144 @@ impl Default for RenderConfig {
             render_ui_score: true,
             render_ui_combo: true,
             render_ui_bar: true,
+            render_ui_milthm: false,
+            flip_chart: false,
+            flip_ui: false,
+            mirror_angle: 0.,
             baoying_sp: false,
-            baoying_sp_wow_height: 0.043,
-            baoying_sp_wow_offset_x: 0.02,
-            baoying_sp_wow_offset_y: 0.02,
-            baoying_sp_title_height: 0.056,
-            baoying_sp_title_offset_x: 0.03,
-            baoying_sp_title_offset_y: 0.,
-            baoying_sp_score_offset_x: 0.,
-            baoying_sp_score_offset_y: 0.01,
-            baoying_sp_score_height: 0.05,
-            baoying_sp_score_gap: 0.003,
-            baoying_sp_score_squeeze: 1.1,
-            baoying_sp_combo_offset_x: 0.,
-            baoying_sp_combo_offset_y: 0.01,
-            baoying_sp_combo_height: 0.055,
-            baoying_sp_combo_gap: 0.,
-            baoying_sp_combo_squeeze: 1.1,
-            baoying_sp_combo_label_height: 0.055,
-            baoying_sp_combo_label_offset_x: 0.,
-            baoying_sp_combo_label_offset: 0.01,
-            baoying_sp_diff_height: 0.05,
-            baoying_sp_diff_gap_sp_lv: 0.1,
-            baoying_sp_diff_gap_lv_question: 0.,
-            baoying_sp_diff_squeeze: 1.2,
-            baoying_sp_diff_offset_x: -0.05,
-            baoying_sp_diff_offset_y: 0.029,
-            baoying_sp_digits_rtl: true,
-            baoying_sp_hit_fx_scale: 0.5,
-            baoying_sp_hit_fx_rotate: false,
-            baoying_sp_particle_count: 0,
+            baoying_sp_wow_height: base.baoying_sp_wow_height,
+            baoying_sp_wow_offset_x: base.baoying_sp_wow_offset_x,
+            baoying_sp_wow_offset_y: base.baoying_sp_wow_offset_y,
+            baoying_sp_title_height: base.baoying_sp_title_height,
+            baoying_sp_title_offset_x: base.baoying_sp_title_offset_x,
+            baoying_sp_title_offset_y: base.baoying_sp_title_offset_y,
+            baoying_sp_score_offset_x: base.baoying_sp_score_offset_x,
+            baoying_sp_score_offset_y: base.baoying_sp_score_offset_y,
+            baoying_sp_score_height: base.baoying_sp_score_height,
+            baoying_sp_score_gap: base.baoying_sp_score_gap,
+            baoying_sp_score_squeeze: base.baoying_sp_score_squeeze,
+            baoying_sp_combo_offset_x: base.baoying_sp_combo_offset_x,
+            baoying_sp_combo_offset_y: base.baoying_sp_combo_offset_y,
+            baoying_sp_combo_height: base.baoying_sp_combo_height,
+            baoying_sp_combo_gap: base.baoying_sp_combo_gap,
+            baoying_sp_combo_squeeze: base.baoying_sp_combo_squeeze,
+            baoying_sp_combo_label_height: base.baoying_sp_combo_label_height,
+            baoying_sp_combo_label_offset_x: base.baoying_sp_combo_label_offset_x,
+            baoying_sp_combo_label_offset: base.baoying_sp_combo_label_offset,
+            baoying_sp_diff_height: base.baoying_sp_diff_height,
+            baoying_sp_diff_gap_sp_lv: base.baoying_sp_diff_gap_sp_lv,
+            baoying_sp_diff_gap_lv_question: base.baoying_sp_diff_gap_lv_question,
+            baoying_sp_diff_squeeze: base.baoying_sp_diff_squeeze,
+            baoying_sp_diff_offset_x: base.baoying_sp_diff_offset_x,
+            baoying_sp_diff_offset_y: base.baoying_sp_diff_offset_y,
+            baoying_sp_digits_rtl: base.baoying_sp_digits_rtl,
+            baoying_sp_hit_fx_scale: base.baoying_sp_hit_fx_scale,
+            baoying_sp_hit_fx_rotate: base.baoying_sp_hit_fx_rotate,
+            baoying_sp_particle_count: base.baoying_sp_particle_count,
             jingluan_sp: false,
-            jingluan_sp_chan_height: 0.99,
-            jingluan_sp_chan_offset_y: -0.1,
-            jingluan_sp_chan_fade_in: 0.,
-            jingluan_sp_chan_fade_out: 0.,
-            jingluan_sp_guang_height: 1.,
-            jingluan_sp_guang_offset_y: 0.,
-            jingluan_sp_guang_fade_in: 0.,
-            jingluan_sp_guang_fade_out: 0.,
-            jingluan_sp_mopemope_height: 1.,
-            jingluan_sp_mopemope_offset_y: 0.,
-            jingluan_sp_mopemope_fade_in: 0.,
-            jingluan_sp_mopemope_fade_out: 0.,
-            jingluan_sp_dim: 0.18,
+            jingluan_sp_chan_height: base.jingluan_sp_chan_height,
+            jingluan_sp_chan_offset_y: base.jingluan_sp_chan_offset_y,
+            jingluan_sp_chan_fade_in: base.jingluan_sp_chan_fade_in,
+            jingluan_sp_chan_fade_out: base.jingluan_sp_chan_fade_out,
+            jingluan_sp_guang_height: base.jingluan_sp_guang_height,
+            jingluan_sp_guang_offset_y: base.jingluan_sp_guang_offset_y,
+            jingluan_sp_guang_fade_in: base.jingluan_sp_guang_fade_in,
+            jingluan_sp_guang_fade_out: base.jingluan_sp_guang_fade_out,
+            jingluan_sp_mopemope_height: base.jingluan_sp_mopemope_height,
+            jingluan_sp_mopemope_offset_y: base.jingluan_sp_mopemope_offset_y,
+            jingluan_sp_mopemope_fade_in: base.jingluan_sp_mopemope_fade_in,
+            jingluan_sp_mopemope_fade_out: base.jingluan_sp_mopemope_fade_out,
+            jingluan_sp_dim: base.jingluan_sp_dim,
             qzkago_sp: false,
-            qzkago_sp_start: 77.07,
-            qzkago_sp_white_in: 65. / 60.,
-            qzkago_sp_white_out: 30. / 60.,
+            qzkago_sp_start: base.qzkago_sp_start,
+            qzkago_sp_white_in: base.qzkago_sp_white_in,
+            qzkago_sp_white_out: base.qzkago_sp_white_out,
             clock_paradox_sp: false,
-            clock_paradox_sp_scale: 1.,
-            clock_paradox_sp_offset_x: 0.,
-            clock_paradox_sp_offset_y: 0.,
-            clock_paradox_sp_flash1_on: 108.020,
-            clock_paradox_sp_flash2_on: 109.720,
-            clock_paradox_sp_flash3_on: 111.42,
-            clock_paradox_sp_flash4_on: 142.287,
-            clock_paradox_sp_flash1_fade: 108.453,
-            clock_paradox_sp_flash2_fade: 110.170,
-            clock_paradox_sp_flash3_fade: 111.870,
-            clock_paradox_sp_flash4_fade: 145.077,
+            clock_paradox_sp_scale: base.clock_paradox_sp_scale,
+            clock_paradox_sp_offset_x: base.clock_paradox_sp_offset_x,
+            clock_paradox_sp_offset_y: base.clock_paradox_sp_offset_y,
+            clock_paradox_sp_flash1_on: base.clock_paradox_sp_flash1_on,
+            clock_paradox_sp_flash2_on: base.clock_paradox_sp_flash2_on,
+            clock_paradox_sp_flash3_on: base.clock_paradox_sp_flash3_on,
+            clock_paradox_sp_flash4_on: base.clock_paradox_sp_flash4_on,
+            clock_paradox_sp_flash1_fade: base.clock_paradox_sp_flash1_fade,
+            clock_paradox_sp_flash2_fade: base.clock_paradox_sp_flash2_fade,
+            clock_paradox_sp_flash3_fade: base.clock_paradox_sp_flash3_fade,
+            clock_paradox_sp_flash4_fade: base.clock_paradox_sp_flash4_fade,
             mopemope_sp: false,
             rr_sp: false,
-            mopemope_sp_color_a: [0.4118, 0.2980, 0.1412],
-            mopemope_sp_color_b: [0.3412, 0.2314, 0.0588],
+            mopemope_sp_color_a: base.mopemope_sp_color_a,
+            mopemope_sp_color_b: base.mopemope_sp_color_b,
+            message_sp: false,
+            message_timeline: base.message_timeline,
+            message_time_offset: base.message_time_offset,
+            message_bg_hide_time: base.message_bg_hide_time,
+            message_pass_kaleido: base.message_pass_kaleido,
+            message_pass_vignette: base.message_pass_vignette,
+            message_pass_glitch: base.message_pass_glitch,
+            message_pass_band: base.message_pass_band,
+            message_pass_lens: base.message_pass_lens,
+            message_pass_esc: base.message_pass_esc,
+            message_pass_bloom: base.message_pass_bloom,
+            message_pass_particles: base.message_pass_particles,
+            message_vignette_smoothness: base.message_vignette_smoothness,
+            message_vignette_radius: base.message_vignette_radius,
+            message_vignette_darkness: base.message_vignette_darkness,
+            message_vignette_noise: base.message_vignette_noise,
+            message_vignette_line: base.message_vignette_line,
+            message_vignette_strength: base.message_vignette_strength,
+            message_lens_size: base.message_lens_size,
+            message_lens_convergence: base.message_lens_convergence,
+            message_lens_edge: base.message_lens_edge,
+            message_lens_aspect: base.message_lens_aspect,
+            message_glitch_range: base.message_glitch_range,
+            message_glitch_strength: base.message_glitch_strength,
+            message_band_width: base.message_band_width,
+            message_band_smoothness: base.message_band_smoothness,
+            message_band_brightness: base.message_band_brightness,
+            message_band_vertical: base.message_band_vertical,
+            message_kaleido_mix: base.message_kaleido_mix,
+            message_kaleido_strength: base.message_kaleido_strength,
+            message_kaleido_contrast: base.message_kaleido_contrast,
+            message_kaleido_saturation: base.message_kaleido_saturation,
+            message_kaleido_hue: base.message_kaleido_hue,
+            message_kaleido_center: base.message_kaleido_center,
+            message_kaleido_smoothness: base.message_kaleido_smoothness,
+            message_exposure: base.message_exposure,
+            message_saturation: base.message_saturation,
+            message_contrast: base.message_contrast,
+            message_bloom_brightness: base.message_bloom_brightness,
+            message_bloom_strength: base.message_bloom_strength,
+            message_bloom_intensity: base.message_bloom_intensity,
+            message_bloom_threshold: base.message_bloom_threshold,
+            message_bloom_radius: base.message_bloom_radius,
+            message_particle_start: base.message_particle_start,
+            message_particle_lifetime: base.message_particle_lifetime,
+            message_particle_count: base.message_particle_count,
+            message_particle_size: base.message_particle_size,
+            message_particle_speed: base.message_particle_speed,
+            message_particle_hide_y: base.message_particle_hide_y,
+            message_particle_hide_smoothness: base.message_particle_hide_smoothness,
+            message_particle_glow: base.message_particle_glow,
+            message_particle_opacity: base.message_particle_opacity,
             xuejiang_sp: false,
-            xuejiang_sp_fake_notes: 305.,
-            xuejiang_sp_fake_bar_seconds: 120.,
-            xuejiang_sp_burst_combo: 240,
-            xuejiang_sp_roll_scale: 0.75,
-            xuejiang_sp_diff_fake: "IN Lv.I2".to_owned(),
-            xuejiang_sp_diff_real: "SP Lv.?".to_owned(),
-            xuejiang_sp_volume_percentile: 0.99,
-            xuejiang_sp_volume_gamma: 1.05,
-            xuejiang_sp_volume_smooth: 0.07,
-            xuejiang_sp_face_hit_start: 170.7692,
-            xuejiang_sp_face_period: 4.1026,
-            xuejiang_sp_face_rounds: 4,
-            xuejiang_sp_face_lead_show: 3.5897,
-            xuejiang_sp_face_lead_roll: 2.8205,
-            xuejiang_sp_face_text_show: "(⊙o⊙)".to_owned(),
-            xuejiang_sp_face_text_roll: "(⊙ω⊙)".to_owned(),
-            xuejiang_sp_face_text_hit: "Ｏ(≧▽≦)Ｏ".to_owned(),
+            xuejiang_sp_fake_notes: base.xuejiang_sp_fake_notes,
+            xuejiang_sp_fake_bar_seconds: base.xuejiang_sp_fake_bar_seconds,
+            xuejiang_sp_burst_combo: base.xuejiang_sp_burst_combo,
+            xuejiang_sp_roll_scale: base.xuejiang_sp_roll_scale,
+            xuejiang_sp_diff_fake: base.xuejiang_sp_diff_fake.clone(),
+            xuejiang_sp_diff_real: base.xuejiang_sp_diff_real.clone(),
+            xuejiang_sp_volume_percentile: base.xuejiang_sp_volume_percentile,
+            xuejiang_sp_volume_gamma: base.xuejiang_sp_volume_gamma,
+            xuejiang_sp_volume_smooth: base.xuejiang_sp_volume_smooth,
+            xuejiang_sp_face_hit_start: base.xuejiang_sp_face_hit_start,
+            xuejiang_sp_face_period: base.xuejiang_sp_face_period,
+            xuejiang_sp_face_rounds: base.xuejiang_sp_face_rounds,
+            xuejiang_sp_face_lead_show: base.xuejiang_sp_face_lead_show,
+            xuejiang_sp_face_lead_roll: base.xuejiang_sp_face_lead_roll,
+            xuejiang_sp_face_text_show: base.xuejiang_sp_face_text_show.clone(),
+            xuejiang_sp_face_text_roll: base.xuejiang_sp_face_text_roll.clone(),
+            xuejiang_sp_face_text_hit: base.xuejiang_sp_face_text_hit.clone(),
             render_bg: true,
             render_bg_dim: true,
             solid_bg: None,
@@ -1035,6 +1265,8 @@ impl Default for RenderConfig {
             negative_length_hold: false,
             hold_particle_interval_ratio: 1.,
             line_length: 6.,
+            line_thickness_scale: 1.,
+            line_alpha: 1.,
             score_total: 1_000_000,
             preview_start: 0.,
             preview_end: 0.,
@@ -1066,20 +1298,57 @@ impl Default for RenderConfig {
             water_death_particles: 8.,
             water_sfx_volume: 0.5,
             water_sfx_max: 500.,
-            block_area_color: [0.9, 0.1, 0.1],
-            block_area_normal_color: [0.9, 0.1, 0.1],
-            simplified_block_area_text_color: [1.0, 0.3765, 0.5804],
-            simplified_block_area_text_pale_color: [1.0, 1.0, 1.0],
+            lava_fall: false,
+            lava_opacity: 0.85,
+            lava_flow_speed: 0.12,
+            lava_blob_size: 0.12,
+            lava_length: 0.35,
+            lava_hp: 1.,
+            lava_burn_delay: 1.,
+            lava_damage: 1.,
+            lava_damage_interval: 1.,
+            lava_death_time: 0.5,
+            lava_death_particles: 8.,
+            lava_sfx_volume: 0.5,
+            lava_sfx_max: 500.,
+            block_area_color: dps::config::hex_color("#E61A1A"),
+            block_area_normal_color: dps::config::hex_color("#E61A1A"),
+            simplified_block_area_text_color: dps::config::hex_color("#FF6094"),
+            simplified_block_area_text_pale_color: dps::config::hex_color("#FFFFFF"),
             block_area_alpha: 0.25,
+            block_area_reveal: false,
+            block_area_reveal_cutouts: true,
+            block_area_reveal_outline: true,
+            block_area_reveal_alpha: 0.5,
+            block_area_swap_activation: false,
+            block_area_draw_on_top: false,
+            block_area_ignore_skin: false,
             block_area_density: 2.5,
             block_area_spark: true,
             block_area_noise_blotch: true,
             block_area_displace_strength: 0.15,
+            block_area_color_radius: 1.0,
+            block_area_fill_strength: 0.667,
             block_area_pixel_scale: 6.0,
             block_area_displace_speed: 1.5,
             block_area_noise_radius: 0.48,
             block_area_noise_smoothness: 1.0,
             block_area_edge_noise: 1.0,
+            block_area_edge_opacity: 0.8,
+            block_area_edge_color: Some([1., 0.33018857, 0.33018857]),
+            block_area_glow_intensity: 0.8,
+            block_area_glow_color: Some([1., 0.17924517, 0.17924517]),
+            block_area_shine_speed: 37.9,
+            block_area_shine_brightness: 0.12,
+            block_area_disabled_opacity: 0.4,
+            block_area_color_blur: 0.0,
+            block_area_noise_evo_speed: 0.03,
+            block_area_spark_color: Some([1., 0.28490567, 0.28490567]),
+            block_area_spark_opacity: 5.69,
+            block_area_spark_hue_shift: 0.2,
+            block_area_spark_displace: 2.39,
+            block_area_noise_tint: Some([1., 0., 0.]),
+            block_area_displace_blend: 0.411,
             direct_block_hollow: false,
             block_area_distort: true,
             // 判定范围：默认关闭（与前端 DEFAULT_RENDER_CONFIG、config.toml 一致）
@@ -1116,6 +1385,19 @@ impl Default for RenderConfig {
             fixed_lane_interval: 0.2,
             fixed_lane_hold_length: true,
             fixed_lane_third: false,
+            // 旋转式谱面：默认关闭（与前端 DEFAULT_RENDER_CONFIG、config.toml 一致）
+            rotary_chart: false,
+            rotary_chart_speed: 150.,
+            rotary_chart_radius: 0.35,
+            rotary_chart_overlap: true,
+            rotary_chart_offset: 0.06,
+            rotary_chart_arc: true,
+            sweep_chart: false,
+            sweep_chart_speed: 0.55,
+            sweep_chart_safe: 0.28,
+            sweep_chart_window: 0.4,
+            sweep_chart_fade: 0.5,
+            sweep_chart_early_alpha: 1.0,
             // 谱面修改：七个功能默认全关（与前端 DEFAULT_RENDER_CONFIG、config.toml 一致）
             chart_mod_replace: false,
             chart_mod_replace_tap: "tap".to_owned(),
@@ -1336,12 +1618,21 @@ pub fn find_ffmpeg() -> Result<Option<String>> {
     } else {
         "ffmpeg"
     };
-    let ffmpeg = exe_dir.join(ffmpeg);
-    Ok(if test_ffmpeg(&ffmpeg) {
-        Some(ffmpeg.display().to_string())
-    } else {
-        None
-    })
+    // 程序目录里的两份排在 PATH 前面：随程序发的那份、程序自己下下来的那份都跟版本绑在一起，
+    // 比用户机器上某个全局 ffmpeg 更可预期；顺带也避开「裸名字 `ffmpeg` 被当前目录里的同名
+    // 文件夹接住」这种情况（那样返回的是相对路径，换个工作目录就找不到）。
+    let downloaded = exe_dir.join("ffmpeg").join(ffmpeg);
+    if test_ffmpeg(&downloaded) {
+        return Ok(Some(downloaded.display().to_string()));
+    }
+    let bundled = exe_dir.join(ffmpeg);
+    if test_ffmpeg(&bundled) {
+        return Ok(Some(bundled.display().to_string()));
+    }
+    if test_ffmpeg("ffmpeg") {
+        return Ok(Some("ffmpeg".to_owned()));
+    }
+    Ok(None)
 }
 
 /// 设置页「FFmpeg 路径」那格显示的**目录**（那格写的是 exe 所在的文件夹，不是 exe 本身）。
@@ -1666,6 +1957,14 @@ fn is_mopemope_sp_chart(path: &Path) -> bool {
     matches_chart_stem(path, MOPEMOPE_SP_CHART_STEM)
 }
 
+/// 「Message SP」特殊演出的谱面名（同样既可能是 `.pez`，也可能是解包目录）。
+const MESSAGE_SP_CHART_STEM: &str = "Message.くるぶっこちゃん.100.SP";
+
+/// 判断输入路径是不是「Message SP」特殊演出的那一份谱面。判定规则同 `is_xuejiang_sp_chart`。
+fn is_message_chart(path: &Path) -> bool {
+    matches_chart_stem(path, MESSAGE_SP_CHART_STEM)
+}
+
 /// 路径最后一段是否等于 `stem`，或者等于 `stem.pez`。
 fn matches_chart_stem(path: &Path, stem: &str) -> bool {
     let Some(name) = path.file_name().and_then(|it| it.to_str()) else {
@@ -1765,11 +2064,36 @@ fn baoying_sp_respack_path() -> Option<String> {
 /// 打击特效颜色是「配置里的 `hitcolor` 非空就盖过资源包的 `colorPerfectFx`」，所以这里直接写死，
 /// 免得用户自己设过的颜色把演出改掉。
 fn apply_rr_chart(config: &mut RenderConfig) {
+    apply_rr_look(config);
+    config.res_pack_path = rr_respack_path().or_else(crate::common::default_respack_path);
+}
+
+/// 「Rr」演出里与皮肤无关的那部分固定配置（皮肤由调用方决定：成片给磁盘路径，调试窗口给内存表目录名）。
+fn apply_rr_look(config: &mut RenderConfig) {
     config.rr_sp = true;
     config.render_bg = false;
     config.particle_square = false;
     config.hitcolor = "#FBA373".to_string();
-    config.res_pack_path = rr_respack_path().or_else(crate::common::default_respack_path);
+}
+
+/// 按谱面名把八套演出里对应的那一族强开（成片与调试窗口共用同一套判据）。
+///
+/// 皮肤也跟着钉：「报应」钉 `appendant.retri`、「Rr」钉 `appendant.rr`；缺包退回默认皮肤。
+fn apply_chart_animations(config: &mut RenderConfig, path: &Path) {
+    config.xuejiang_sp = is_xuejiang_sp_chart(path);
+    config.jingluan_sp = is_jingluan_sp_chart(path);
+    config.mopemope_sp = is_mopemope_sp_chart(path);
+    config.message_sp = is_message_chart(path);
+    config.qzkago_sp = is_qzkago_chart(path);
+    config.clock_paradox_sp = is_clock_paradox_chart(path);
+    if is_baoying_sp_chart(path) {
+        config.baoying_sp = true;
+        // 缺 `appendant.retri` 时退回默认皮肤，别拿着加载不了的路径去读
+        config.res_pack_path = baoying_sp_respack_path().or_else(crate::common::default_respack_path);
+    }
+    if is_rr_chart(path) {
+        apply_rr_chart(config);
+    }
 }
 
 pub async fn generate_resource(
@@ -1818,19 +2142,7 @@ pub async fn generate_resource(
         };
 
         let path = args_input.unwrap();
-        config.xuejiang_sp = is_xuejiang_sp_chart(Path::new(&path));
-        config.jingluan_sp = is_jingluan_sp_chart(Path::new(&path));
-        config.mopemope_sp = is_mopemope_sp_chart(Path::new(&path));
-        config.qzkago_sp = is_qzkago_chart(Path::new(&path));
-        config.clock_paradox_sp = is_clock_paradox_chart(Path::new(&path));
-        if is_baoying_sp_chart(Path::new(&path)) {
-            config.baoying_sp = true;
-            // 缺 `appendant.retri` 时退回默认皮肤，别拿着 `None` 之外的坏路径去加载
-            config.res_pack_path = baoying_sp_respack_path().or_else(crate::common::default_respack_path);
-        }
-        if is_rr_chart(Path::new(&path)) {
-            apply_rr_chart(&mut config);
-        }
+        apply_chart_animations(&mut config, Path::new(&path));
 
         let mut fs = fs::fs_from_file(path.as_ref())
             .with_context(|| tl!("load-chart-failed", "path" => path.clone()))?;
@@ -1892,19 +2204,7 @@ pub async fn generate_resource(
             .with_context(|| tl!("load-chart-failed", "path" => path.display().to_string()))?;
 
         let mut config = params.config;
-        config.xuejiang_sp = is_xuejiang_sp_chart(&path);
-        config.jingluan_sp = is_jingluan_sp_chart(&path);
-        config.mopemope_sp = is_mopemope_sp_chart(&path);
-        config.qzkago_sp = is_qzkago_chart(&path);
-        config.clock_paradox_sp = is_clock_paradox_chart(&path);
-        if is_baoying_sp_chart(&path) {
-            config.baoying_sp = true;
-            // 缺 `appendant.retri` 时退回默认皮肤，别拿着 `None` 之外的坏路径去加载
-            config.res_pack_path = baoying_sp_respack_path().or_else(crate::common::default_respack_path);
-        }
-        if is_rr_chart(&path) {
-            apply_rr_chart(&mut config);
-        }
+        apply_chart_animations(&mut config, &path);
         let info = params.info;
 
         Ok((fs, output_path, config, info))
@@ -1947,6 +2247,36 @@ fn resample_to(clip: &AudioClip, target_rate: u32, name: &str) -> AudioClip {
     AudioClip::from_raw(out, target_rate)
 }
 
+/// 把「声道设定」编成 ffmpeg 滤镜片段：先统一成立体声，再按增益收放左右声道。
+///
+/// 单声道素材（按键音就是）先 `aformat` 复制成两个声道，`pan` 的 `c0`/`c1` 才有意义；
+/// 两个增益都是 1 时返回空串，成片音轨保持原样、不加多余滤镜。
+/// 增益小于 0 没有物理意义，这里按下限 0（静音）处理。
+fn channel_gain_filter(left: f32, right: f32) -> String {
+    let (left, right) = (left.max(0.), right.max(0.));
+    if left == 1. && right == 1. {
+        return String::new();
+    }
+    format!(",aformat=channel_layouts=stereo,pan=stereo|c0={left}*c0|c1={right}*c1")
+}
+
+/// 「立体按键」：按按键的横向位置（谱面坐标 -1..1）把打击音分到四个声道分区。
+///
+/// 最外侧两段（|x| ≥ 0.5）只响靠边的那一侧（对侧完全静音）；中间两段（|x| < 0.5）
+/// 保持靠边一侧满增益，另一侧从居中的 1 线性降到 0，走到 ±0.5 时正好接上「单侧响」。
+/// 这样居中时左右都是 1（和关闭时听到的一样），越靠边越偏，没有台阶感。
+fn stereo_hit_gains(enabled: bool, position: f64) -> (f32, f32) {
+    if !enabled {
+        return (1., 1.);
+    }
+    let x = position.clamp(-1., 1.) as f32;
+    if x < 0. {
+        (1., (1. + 2. * x).clamp(0., 1.))
+    } else {
+        ((1. - 2. * x).clamp(0., 1.), 1.)
+    }
+}
+
 pub async fn main(cmd: bool) -> Result<()> {
     // 渲染全程静音：引擎里的实时播放（AUTOPLAY 按键音、进水受击 / 死亡音效、BGM、结尾曲）
     // 只是在跑帧时被听见，成片的音轨全部由这个进程离线合成 / 混流 ⇒ 直接关掉实时播放。
@@ -1968,6 +2298,11 @@ pub async fn main(cmd: bool) -> Result<()> {
     let mut painter = TextPainter::new(font);
     let volume_music = std::mem::take(&mut config.volume_music);
     let volume_sfx = std::mem::take(&mut config.volume_sfx);
+    // 「声道设定」只影响成片：这里先把两组增益编成滤镜片段。
+    // 音乐（含结尾曲）在主 ffmpeg 那一趟用；真正的打击音要等帧跑完才知道哪些溺水死亡了，
+    // 是在最后那趟 remux 里混进来的，所以按键音的片段留到 remux 再用。
+    let music_channel_gain = channel_gain_filter(config.music_left_gain, config.music_right_gain);
+    let sfx_channel_gain = channel_gain_filter(config.sfx_left_gain, config.sfx_right_gain);
     let mut prpr_config = config.to_config();
     prpr_config.mods = Mods::AUTOPLAY;
     // 资源包：跟着 config 里选的那份走；没选、或选中的包已被删掉，就用默认皮肤
@@ -2071,6 +2406,25 @@ pub async fn main(cmd: bool) -> Result<()> {
         let track_length = prpr_config.play_end_time.unwrap_or(music_length).min(music_length);
         chart.apply_chart_mods(&chart_mods, aspect, track_length);
     }
+    // 「卡顿变速」同样会改按键高度（打击音轨按按键时刻铺，不改就和画面对不上），
+    // 参数与 `GameScene::new` 保持一致；那边再调一次会被 `Chart::stutter_speed_applied` 挡掉。
+    if prpr_config.stutter_speed {
+        let track_length = prpr_config.play_end_time.unwrap_or(music_length).min(music_length);
+        chart.apply_stutter_speed(
+            prpr_config.stutter_speed_interval as f64,
+            prpr_config.stutter_speed_freeze as f64,
+            track_length,
+        );
+    }
+    let offset = chart.offset + info.offset;
+    // 谱面里可能有写到音乐结束之后的按键（长条尾端尤其常见）：成片长度若仍按音乐长度收尾，
+    // 这些按键在录像里会被切断。与 `GameScene::new` 共用同一条规则，保证录像的结束时刻与
+    // 场景实际收尾一致。按键时刻是谱面时间，实际响在 `time + offset`，先换算到音频时间再比。
+    let track_length = GameScene::track_length_with_note_tail(
+        music_length,
+        prpr_config.play_end_time,
+        chart.last_note_time() + offset,
+    );
     let ending_music = resample_to(&res_pack.endings[0], sample_rate, "ending_music");
     let ending_music_sample_rate = ending_music.sample_rate();
     let sfx_click = resample_to(&res_pack.sfx_click, sample_rate, "sfx_click");
@@ -2095,7 +2449,6 @@ pub async fn main(cmd: bool) -> Result<()> {
     let mut gl = unsafe { get_internal_gl() };
 
     let fps = config.fps;
-    let offset = chart.offset + info.offset;
     let speed = config.speed as f64;
     let speed_time_ratio = 1.0 / speed;
 
@@ -2110,30 +2463,15 @@ pub async fn main(cmd: bool) -> Result<()> {
         0.0
     };
 
-    let chart_length = before_time
-        + config
-            .play_end_time
-            .unwrap_or(music_length)
-            .min(music_length)
-            * speed_time_ratio
+    let chart_length = before_time + track_length * speed_time_ratio
         - config.play_start_time * speed_time_ratio
         - offset
         + WAIT_TIME * speed_time_ratio;
-    let chart_length_music = before_time_music
-        + config
-            .play_end_time
-            .unwrap_or(music_length)
-            .min(music_length)
+    let chart_length_music = before_time_music + track_length
         - config.play_start_time
         - offset
         + WAIT_TIME;
-    let chart_length_sfx = config
-        .play_end_time
-        .unwrap_or(music_length)
-        .min(music_length)
-        - config.play_start_time
-        - offset
-        + WAIT_TIME;
+    let chart_length_sfx = track_length - config.play_start_time - offset + WAIT_TIME;
     let video_length = chart_length + config.ending_length;
     let video_length_music = chart_length_music + config.ending_length; // chart_length needs to be divided by speed, but music needs to be rendered at the original speed, which is changed by ffmpeg
     let video_frames = (video_length * fps as f64).ceil() as u64;
@@ -2188,7 +2526,9 @@ pub async fn main(cmd: bool) -> Result<()> {
     let mut output_sfx = Array1::from_vec(vec![0.0_f32; output_sfx_len]);
     let mut output_ending_music = Array1::from_vec(vec![0.0_f32; output_ending_music_len]);
 
-    let mut place_sfx = |pos: f64, clip: &Array1<f32>| {
+    // 「立体按键」：打击音按按键横向位置偏到对应声道；关闭时两个增益都是 1，走原来的整段相加。
+    let stereo_hit = config.stereo_hit;
+    let mut place_sfx = |pos: f64, clip: &Array1<f32>, position_x: f64| {
         let position = (pos * sample_rate_f64).ceil() as usize * 2;
         let len = clip.len();
         let end = position + len;
@@ -2196,7 +2536,14 @@ pub async fn main(cmd: bool) -> Result<()> {
             return;
         }
         let mut slice = output_sfx.slice_mut(s![position..end]);
-        slice += clip;
+        let (left, right) = stereo_hit_gains(stereo_hit, position_x);
+        if left == 1. && right == 1. {
+            slice += clip;
+        } else {
+            for (i, sample) in clip.iter().enumerate() {
+                slice[i] += sample * if i % 2 == 0 { left } else { right };
+            }
+        }
     };
 
     if volume_music != 0.0 {
@@ -2225,15 +2572,27 @@ pub async fn main(cmd: bool) -> Result<()> {
 
     let get_hitsound = |note: &Note| match &note.hitsound {
         HitSound::None => None,
+        // Berry 的长条不放打击音：音轨也别铺它的音头，否则成片里长条照样响一声。
+        // 与游玩侧 `Judge` 同一口径（那边看的是同一份 `berryHold`）。
+        _ if info.berry_hold && matches!(note.kind, NoteKind::Hold { .. }) => None,
         HitSound::Click => Some(&sfx_click),
         HitSound::Flick => Some(&sfx_flick),
         HitSound::Drag => Some(&sfx_drag),
         HitSound::Custom(s) => extra_sfxs.get(s),
     };
 
-    /// 这一遍真正铺进打击音轨的条目：`(视频内时刻, 素材, 谱面时刻, 类型标签, 横向位置)`。
+    // 「立体按键」要按键在判定时刻的横向位置（谱面坐标 -1..1）：把翻译动画拨到按键时刻再读，
+    // 静止的谱面（RPE / PEC 的 position_x）直接就是常量。
+    let note_position = |note: &Note| {
+        let mut translation = note.object.translation.clone();
+        translation.set_time(note.time);
+        translation.0.now() as f64
+    };
+
+    /// 这一遍真正铺进打击音轨的条目：
+    /// `(视频内时刻, 素材, 谱面时刻, 类型标签, 纵向高度, 横向位置)`。
     /// 帧循环跑完之后用它把「溺水死亡的按键」对应的条目从缓冲里减掉。
-    type SfxEntry<'a> = (f64, &'a Array1<f32>, f64, u8, f64);
+    type SfxEntry<'a> = (f64, &'a Array1<f32>, f64, u8, f64, f64);
     let mut sfx_placed: Vec<SfxEntry> = Vec::new();
 
     if volume_sfx != 0.0 {
@@ -2241,6 +2600,13 @@ pub async fn main(cmd: bool) -> Result<()> {
         let judge_offset = config.judge_offset;
         let sfx_start_time = config.play_start_time - config.judge_offset;
         let sfx_end_time = sfx_start_time + chart_length_sfx;
+        // 「分数策略」的谱面要按策略铺音：点名的 Miss 不响，Good 提前到点按的那一刻响，
+        // 没点名的也带上和回放相同的随机提前量 —— 否则成片里漏掉的按键照样「嗒」一声，
+        // 和试玩 / 预览里听到的对不上。
+        let score_plan = chart
+            .score_strategy
+            .as_ref()
+            .map(|it| it.plan_map(&chart));
         let mut sfx_list: Vec<SfxEntry> = Vec::with_capacity(
             chart
                 .lines
@@ -2248,27 +2614,41 @@ pub async fn main(cmd: bool) -> Result<()> {
                 .map(|line| line.notes.len())
                 .sum::<usize>(),
         );
+        for (line_index, line) in chart.lines.iter().enumerate() {
+            for (note_index, note) in line.notes.iter().enumerate() {
+                if note.fake {
+                    continue;
+                }
+                let plan = score_plan
+                    .as_ref()
+                    .and_then(|it| it.get(&(line_index as u32, note_index as u32)))
+                    .copied();
+                if matches!(plan, Some(PlanJudgement::Miss)) {
+                    continue;
+                }
+                // 只有带策略的谱面才有随机提前量；普通谱面仍按判定线上的时刻铺音
+                let lead = if score_plan.is_some() { plan_lead(plan, line_index, note_index) } else { 0.0 };
+                let time = note.time - lead;
+                if !(time > sfx_start_time && time < sfx_end_time) {
+                    continue;
+                }
+                let Some(sfx) = get_hitsound(note) else {
+                    continue;
+                };
+                sfx_list.push((
+                    before_time + time * speed_time_ratio + judge_offset
+                        - config.play_start_time * speed_time_ratio,
+                    sfx,
+                    time,
+                    dps::core::water::note_kind_tag(&note.kind),
+                    note.height,
+                    note_position(note),
+                ));
+            }
+        }
+        let len = sfx_list.len();
 
-        if config.audio_mix_optimization {
-            chart
-                .lines
-                .iter()
-                .flat_map(|line| &line.notes)
-                .filter(|note| !note.fake && note.time > sfx_start_time && note.time < sfx_end_time)
-                .for_each(|note| {
-                    if let Some(sfx) = get_hitsound(&note) {
-                        sfx_list.push((
-                            before_time + note.time * speed_time_ratio + judge_offset
-                                - config.play_start_time * speed_time_ratio,
-                            sfx,
-                            note.time,
-                            dps::core::water::note_kind_tag(&note.kind),
-                            note.height,
-                        ));
-                    }
-                });
-            let len = sfx_list.len();
-
+        let kept_sfx_list: Vec<SfxEntry> = if config.audio_mix_optimization {
             sfx_list.sort_by(|a, b| {
                 let a1 = round_to_step(a.0, 0.005);
                 let a2 = round_to_step(b.0, 0.005);
@@ -2288,7 +2668,7 @@ pub async fn main(cmd: bool) -> Result<()> {
             let mut last_t = 0.0;
             let mut count = 0;
 
-            for &(pos, clip, note_time, kind_tag, note_height) in &sfx_list {
+            for &(pos, clip, note_time, kind_tag, note_height, position_x) in &sfx_list {
                 let pos = round_to_step(pos, 0.005);
                 let is_new_group = match last_arr {
                     None => true,
@@ -2299,34 +2679,36 @@ pub async fn main(cmd: bool) -> Result<()> {
                     last_arr = Some(clip);
                     last_t = pos;
                     count = 1;
-                    kept_sfx_list.push((pos, clip, note_time, kind_tag, note_height));
-                } else {
-                    if count < 3 {
-                        kept_sfx_list.push((pos, clip, note_time, kind_tag, note_height));
-                        count += 1;
-                    }
+                    kept_sfx_list.push((pos, clip, note_time, kind_tag, note_height, position_x));
+                } else if count < 3 {
+                    kept_sfx_list.push((pos, clip, note_time, kind_tag, note_height, position_x));
+                    count += 1;
                 }
             }
-            drop(sfx_list);
+            kept_sfx_list
+        } else {
+            sfx_list
+        };
 
-            let num = kept_sfx_list.len();
+        let num = kept_sfx_list.len();
+        if ipc {
+            send(IPCEvent::MixingSfx(num as u64));
+        }
+        for (pos, sfx, note_time, kind_tag, note_height, position_x) in kept_sfx_list {
+            if !cmd && crate::inline_render::is_canceled() {
+                crate::trace_cli("render:canceled-during-sfx");
+                return Ok(());
+            }
+            place_sfx(pos, sfx, position_x);
+            sfx_placed.push((pos, sfx, note_time, kind_tag, note_height, position_x));
             if ipc {
-                send(IPCEvent::MixingSfx(num as u64));
+                send(IPCEvent::Sfx);
             }
-            for (pos, sfx, note_time, kind_tag, note_height) in kept_sfx_list {
-                if !cmd && crate::inline_render::is_canceled() {
-                    crate::trace_cli("render:canceled-during-sfx");
-                    return Ok(());
-                }
-                place_sfx(pos, sfx);
-                sfx_placed.push((pos, sfx, note_time, kind_tag, note_height));
-                if ipc {
-                    send(IPCEvent::Sfx);
-                }
-            }
+        }
 
-            let elapsed = sfx_time.elapsed();
-            stages.push(("打击音效", elapsed));
+        let elapsed = sfx_time.elapsed();
+        stages.push(("打击音效", elapsed));
+        if config.audio_mix_optimization {
             crate::console!(
                 "[谱面] 打击音效 {} 个（等效 {:.2} 个/秒，实际 {:.2} 个/秒）",
                 len,
@@ -2334,41 +2716,6 @@ pub async fn main(cmd: bool) -> Result<()> {
                 num as f32 / elapsed.as_secs_f32()
             )
         } else {
-            chart
-                .lines
-                .iter()
-                .flat_map(|line| &line.notes)
-                .filter(|note| !note.fake && note.time > sfx_start_time && note.time < sfx_end_time)
-                .for_each(|note| {
-                    if let Some(sfx) = get_hitsound(&note) {
-                        sfx_list.push((
-                            before_time + note.time * speed_time_ratio + judge_offset
-                                - config.play_start_time * speed_time_ratio,
-                            sfx,
-                            note.time,
-                            dps::core::water::note_kind_tag(&note.kind),
-                            note.height,
-                        ));
-                    }
-                });
-            let num = sfx_list.len();
-            if ipc {
-                send(IPCEvent::MixingSfx(num as u64));
-            }
-            for (pos, sfx, note_time, kind_tag, note_height) in sfx_list {
-                if !cmd && crate::inline_render::is_canceled() {
-                    crate::trace_cli("render:canceled-during-sfx");
-                    return Ok(());
-                }
-                place_sfx(pos, sfx);
-                sfx_placed.push((pos, sfx, note_time, kind_tag, note_height));
-                if ipc {
-                    send(IPCEvent::Sfx);
-                }
-            }
-
-            let elapsed = sfx_time.elapsed();
-            stages.push(("打击音效", elapsed));
             crate::console!(
                 "[谱面] 打击音效 {} 个（{:.2} 个/秒）",
                 num,
@@ -2673,6 +3020,9 @@ pub async fn main(cmd: bool) -> Result<()> {
         String::new()
     };
     ffmpeg_audio_filter_music += &ffmpeg_audio_filter_music_speed;
+    // 音乐的左右声道放在最后：音量 / 变速都处理完，再按最终的立体声画面收放两个声道。
+    // 按键音这一趟只是静音占位（真正的音轨在最后那趟 remux 里混进来），不在这里加。
+    ffmpeg_audio_filter_music += &music_channel_gain;
     ffmpeg_audio_filter_music += "[a2];";
 
     let mut ffmpeg_audio_filter_sfx = format!("[1:a]volume={}", volume_sfx);
@@ -2689,16 +3039,41 @@ pub async fn main(cmd: bool) -> Result<()> {
     ffmpeg_audio_filter_sfx += &ffmpeg_audio_filter_sfx_limit;
     ffmpeg_audio_filter_sfx += "[a1];";
 
+    // 结尾曲也是音乐，左右声道跟音乐走同一组增益。
     let ffmpeg_audio_filter_ending = format!(
-        "[3:a]volume={},adelay={}[a3];",
-        volume_music, output_ending_music_delay_string
+        "[3:a]volume={}{},adelay={}[a3];",
+        volume_music, music_channel_gain, output_ending_music_delay_string
     );
 
-    let ffmpeg_audio_filter_mix = if config.hires {
-        format!("[a1][a2][a3]amix=inputs=3:duration=first:normalize=0[a]")
+    // 「分离音轨」：音乐（含结尾曲）与按键音各出一条轨，不再 amix 到一起。
+    // 音轨顺序固定为 0 = 音乐、1 = 按键音；`[a1]` 这一趟只是等长静音占位，
+    // 拿它 `asplit` 一份给音乐轨定长（原来 mix 时也是靠它 `duration=first` 对齐视频长度）。
+    let (ffmpeg_audio_filter_mix, ffmpeg_audio_map) = if config.separate_tracks {
+        let music_track = if config.hires {
+            "[a1]asplit=2[a1s][a1m];[a1m][a2][a3]amix=inputs=3:duration=first:normalize=0[am]".to_owned()
+        } else {
+            "[a1]asplit=2[a1s][a1m];[a1m][a2][a3]amix=inputs=3:duration=first:normalize=0[am0];[am0]alimiter=limit=1.0:level=false:attack=0.1:release=1[am]".to_owned()
+        };
+        let sfx_track = if config.hires {
+            "[a1s]anull[as]".to_owned()
+        } else {
+            "[a1s]alimiter=limit=1.0:level=false:attack=0.1:release=1[as]".to_owned()
+        };
+        (
+            format!("{music_track};{sfx_track}"),
+            // 按键音那条轨在播放器 / 剪辑软件里显示成 `sfx`（mp4/mov 的 stream title 走
+            // `handler_name`，别的容器认 `title`，两个都写上）。
+            " -map [am] -map [as] -metadata:s:a:1 title=sfx -metadata:s:a:1 handler_name=sfx".to_owned(),
+        )
+    } else if config.hires {
+        (
+            "[a1][a2][a3]amix=inputs=3:duration=first:normalize=0[a]".to_owned(),
+            " -map [a]".to_owned(),
+        )
     } else {
-        format!(
-            "[a1][a2][a3]amix=inputs=3:duration=first:normalize=0[aa];[aa]alimiter=limit=1.0:level=false:attack=0.1:release=1[a]"
+        (
+            "[a1][a2][a3]amix=inputs=3:duration=first:normalize=0[aa];[aa]alimiter=limit=1.0:level=false:attack=0.1:release=1[a]".to_owned(),
+            " -map [a]".to_owned(),
         )
     };
 
@@ -2732,7 +3107,7 @@ pub async fn main(cmd: bool) -> Result<()> {
     let pixel_format = if gpu_color_convert { "rgba" } else { "yuv420p" };
 
     let mut args2 = format!(
-        "-c:a {} -c:v {} -movflags +faststart -pix_fmt {} {} {} -filter_complex {} -map 0:v:0 -map [a]{} -f {}",
+        "-c:a {} -c:v {} -movflags +faststart -pix_fmt {} {} {} -filter_complex {} -map 0:v:0{}{} -f {}",
         if config.hires {
             "pcm_f32le"
         } else {
@@ -2743,6 +3118,7 @@ pub async fn main(cmd: bool) -> Result<()> {
         bitrate_control,
         config.bitrate,
         ffmpeg_audio_filter,
+        ffmpeg_audio_map,
         vflip_filter,
         if config.hires { "mov" } else { "mp4" }
     );
@@ -2836,9 +3212,11 @@ pub async fn main(cmd: bool) -> Result<()> {
     let frames = video_frames;
     let mut pause_duration = Duration::ZERO;
 
-    // 进水音效（受伤/死亡）是实时播放的，渲染器只能靠引擎记的事件日志事后补进音轨；
-    // 这里先清掉实时播放时攒下的事件，这一遍渲染记到的才是「这段视频里该响哪几下」。
+    // 进水 / 岩浆音效（受伤/死亡/灼烧）是实时播放的，渲染器只能靠引擎记的事件日志事后补进
+    // 音轨；这里先清掉实时播放时攒下的事件，这一遍渲染记到的才是「这段视频里该响哪几下」。
     let _ = dps::core::water::take_sfx_events();
+    let _ = dps::core::lava::take_sfx_events();
+    let _ = dps::core::lava::take_dead_notes();
 
     for frame in 0..frames {
         // 安卓：用户点了取消就立刻结束渲染（ffmpeg 随 input drop 退出），
@@ -3002,10 +3380,13 @@ pub async fn main(cmd: bool) -> Result<()> {
     }
     drop(input);
     let water_sfx_events = dps::core::water::take_sfx_events();
-    // 「已经溺水死亡的按键不该再响它自己的打击音效」：把它们的条目从内存里的打击音轨里减掉
-    // （同一位置、同一素材 ⇒ 精确抵消，而且发生在任何滤镜之前，不受 limiter 影响），
+    let lava_sfx_events = dps::core::lava::take_sfx_events();
+    // 「已经溺水死亡 / 被烧死的按键不该再响它自己的打击音效」：把它们的条目从内存里的打击音轨
+    // 里减掉（同一位置、同一素材 ⇒ 精确抵消，而且发生在任何滤镜之前，不受 limiter 影响），
     // 写成第二条 wav 交给下面那趟 remux。
-    let drowned_notes = dps::core::water::take_drowned_notes();
+    let mut dead_notes = dps::core::water::take_drowned_notes();
+    dead_notes.extend(dps::core::lava::take_dead_notes());
+    let drowned_notes = dead_notes;
     let mut sfx_wav: Option<TempPath> = None;
     crate::trace_cli(&format!(
         "render:sfx-probe volume_sfx={} volume_music={}",
@@ -3016,7 +3397,7 @@ pub async fn main(cmd: bool) -> Result<()> {
     // 因此只要铺过音（`sfx_placed` 非空）就必须写出这条 wav，否则普通渲染会丢掉全部打击音。
     if volume_sfx != 0.0 && !sfx_placed.is_empty() {
         let mut removed = 0usize;
-        for (pos, sfx, note_time, kind_tag, note_height) in sfx_placed.drain(..) {
+        for (pos, sfx, note_time, kind_tag, note_height, position_x) in sfx_placed.drain(..) {
             let hit = drowned_notes.iter().any(|(t, k, h)| {
                 *k == kind_tag && (t - note_time).abs() < 1e-6 && (h - note_height).abs() < 1e-6
             });
@@ -3029,7 +3410,15 @@ pub async fn main(cmd: bool) -> Result<()> {
                 continue;
             }
             let mut slice = output_sfx.slice_mut(s![position..end]);
-            slice -= sfx;
+            // 必须和 `place_sfx` 用同一组增益：否则「立体按键」开着时减不掉溺水按键那一段。
+            let (left, right) = stereo_hit_gains(stereo_hit, position_x);
+            if left == 1. && right == 1. {
+                slice -= sfx;
+            } else {
+                for (i, sample) in sfx.iter().enumerate() {
+                    slice[i] -= sample * if i % 2 == 0 { left } else { right };
+                }
+            }
             removed += 1;
         }
         if removed > 0 {
@@ -3060,12 +3449,13 @@ pub async fn main(cmd: bool) -> Result<()> {
         frames as f64 / actual_render_time.as_secs_f64()
     );
     proc.wait()?;
-    if !water_sfx_events.is_empty() || sfx_wav.is_some() {
+    if !water_sfx_events.is_empty() || !lava_sfx_events.is_empty() || sfx_wav.is_some() {
         let water_time = Instant::now();
         match mix_water_sfx(
             &ffmpeg,
             &output_path,
             &water_sfx_events,
+            &lava_sfx_events,
             sfx_wav.as_ref().map(|wav| wav.path()),
             volume_sfx,
             sample_rate,
@@ -3076,9 +3466,11 @@ pub async fn main(cmd: bool) -> Result<()> {
             config.hires,
             config.force_limit,
             config.limit_threshold,
+            &sfx_channel_gain,
+            config.separate_tracks,
         ) {
-            Ok(()) => stages.push(("进水", water_time.elapsed())),
-            Err(err) => crate::console!(warn, "[进水] 混入进水音效失败（视频本身正常）：{err}"),
+            Ok(()) => stages.push(("混音", water_time.elapsed())),
+            Err(err) => crate::console!(warn, "[混音] 混入进水 / 打击音轨失败（视频本身正常）：{err}"),
         }
     }
     // 各阶段耗时一行到底：逐行打太占地方，真正要对比的时候又不好一眼看完。
@@ -3170,9 +3562,10 @@ fn write_silent_wav(ffmpeg: &str, output: &Path, sample_rate: u32, samples: usiz
     Ok(())
 }
 
-/// 把这一遍渲染里真正播放过的进水音效（见 [`dps::core::water::take_sfx_events`]）混进渲染好的视频。
+/// 把这一遍渲染里真正播放过的进水 / 岩浆音效（见 [`dps::core::water::take_sfx_events`] 与
+/// [`dps::core::lava::take_sfx_events`]）混进渲染好的视频。
 ///
-/// 进水音效由引擎实时播放（`sasa::Sfx`），而主 ffmpeg 进程在开跑前就要拿到三条 wav 轨，
+/// 这些音效由引擎实时播放（`sasa::Sfx`），而主 ffmpeg 进程在开跑前就要拿到三条 wav 轨，
 /// 所以只能等视频写完再补一遍：`-c:v copy` 只重混音频、不重编码画面，代价很小。
 /// 素材（[`dps::core::water::hit_sfx_bytes`]）是 44.1 kHz 的 mp3，这里线性重采样到音轨的
 /// 48 kHz；事件时刻是引擎的**谱面时间**，按「音符音效」那套公式换算成视频里的位置
@@ -3225,6 +3618,7 @@ fn mix_water_sfx(
     ffmpeg: &str,
     output_path: &Path,
     events: &[(f64, usize, f32)],
+    lava_events: &[(f64, usize, f32)],
     sfx_wav: Option<&Path>,
     volume_sfx: f32,
     sample_rate: u32,
@@ -3235,13 +3629,16 @@ fn mix_water_sfx(
     hires: bool,
     force_limit: bool,
     limit_threshold: f32,
+    sfx_channel_gain: &str,
+    separate_tracks: bool,
 ) -> Result<()> {
     let sample_rate_f64 = sample_rate as f64;
 
-    // 1) 解码素材，统一成目标采样率的立体声交错样本
-    let mut sources: Vec<Vec<f32>> = Vec::new();
-    for bytes in dps::core::water::hit_sfx_bytes().iter() {
-        let clip = AudioClip::new(bytes.to_vec()).context("decode water sfx")?;
+    // 1) 解码素材，统一成目标采样率的立体声交错样本。
+    //    进水与岩浆各自一份素材表，事件下标在**自己那张表里**取模 —— 两边都缺素材时各自
+    //    为空即可，互不影响。
+    fn decode_source(bytes: &[u8], sample_rate_f64: f64) -> Result<Vec<f32>> {
+        let clip = AudioClip::new(bytes.to_vec()).context("decode water / lava sfx")?;
         let rate = clip.sample_rate().max(1) as f64;
         let data = clip_to_vec(&clip);
         // `AudioClip` 不给声道字段，用「帧数 = 时长 × 采样率」反推，再夹到 1..=2 声道
@@ -3261,54 +3658,91 @@ fn mix_water_sfx(
                 out.push(s0 + (s1 - s0) * frac);
             }
         }
-        sources.push(out);
+        Ok(out)
     }
-    // 注意：进水音效素材来自可选的 appendant 包，没装时 `sources` 就是空的。
-    // 以前这里直接 return，会把**音符打击音效**（`sfx_wav`）一起吞掉 —— 表现出来就是
-    // 「背景音乐有、打击音效没有」。所以只有「进水音效和打击音效都没有」时才能早退。
-    let has_sources = !sources.is_empty();
-    if !has_sources && sfx_wav.is_none() {
-        return Ok(());
+    let mut water_src: Vec<Vec<f32>> = Vec::new();
+    for bytes in dps::core::water::hit_sfx_bytes().iter() {
+        water_src.push(decode_source(bytes, sample_rate_f64)?);
+    }
+    let mut lava_src: Vec<Vec<f32>> = Vec::new();
+    for bytes in dps::core::lava::sfx_bytes().iter() {
+        lava_src.push(decode_source(bytes, sample_rate_f64)?);
     }
 
     // 2) 铺进一条与视频等长的缓冲区（末尾多留最长素材的长度）
-    let longest = sources.iter().map(|s| s.len()).max().unwrap_or(0);
-    let total = if has_sources {
-        ((video_length.max(0.) * sample_rate_f64).ceil() as usize) * 2 + longest
-    } else {
-        2
-    };
+    let longest = water_src
+        .iter()
+        .chain(lava_src.iter())
+        .map(|s| s.len())
+        .max()
+        .unwrap_or(0);
+    let total = ((video_length.max(0.) * sample_rate_f64).ceil() as usize) * 2 + longest;
     let mut water = vec![0f32; total];
-    let mut played = 0usize;
-    for &(time, idx, volume) in events.iter().filter(|_| has_sources) {
-        // 谱面时间 -> 视频里的位置（和 `place_sfx` 给音符音效用的是同一套换算）
-        let position = before_time + (time - play_start_time) * speed_time_ratio;
-        if position < 0. {
-            continue;
+    // 谱面时间 -> 视频里的位置（和 `place_sfx` 给音符音效用的是同一套换算）；引擎的实例池是
+    // 「素材轮流建」的，下标取模落回素材（`idx` 可能 >= 素材数）。
+    fn place_events(
+        events: &[(f64, usize, f32)],
+        sources: &[Vec<f32>],
+        buf: &mut [f32],
+        sample_rate_f64: f64,
+        before_time: f64,
+        speed_time_ratio: f64,
+        play_start_time: f64,
+    ) -> usize {
+        if sources.is_empty() {
+            return 0;
         }
-        // 引擎的实例池是「素材轮流建」的，下标取模落回素材（`idx` 可能 >= 素材数）
-        let Some(src) = sources.get(idx % sources.len()) else {
-            continue;
-        };
-        let start = (position * sample_rate_f64).round() as usize * 2;
-        if start >= water.len() {
-            continue;
-        }
-        for (i, sample) in src.iter().enumerate() {
-            let pos = start + i;
-            if pos >= water.len() {
-                break;
+        let mut played = 0usize;
+        for &(time, idx, volume) in events {
+            let position = before_time + (time - play_start_time) * speed_time_ratio;
+            if position < 0. {
+                continue;
             }
-            water[pos] += *sample * volume;
+            let Some(src) = sources.get(idx % sources.len()) else {
+                continue;
+            };
+            let start = (position * sample_rate_f64).round() as usize * 2;
+            if start >= buf.len() {
+                continue;
+            }
+            for (i, sample) in src.iter().enumerate() {
+                let pos = start + i;
+                if pos >= buf.len() {
+                    break;
+                }
+                buf[pos] += *sample * volume;
+            }
+            played += 1;
         }
-        played += 1;
+        played
     }
+    let mut played = place_events(
+        events,
+        &water_src,
+        &mut water,
+        sample_rate_f64,
+        before_time,
+        speed_time_ratio,
+        play_start_time,
+    );
+    played += place_events(
+        lava_events,
+        &lava_src,
+        &mut water,
+        sample_rate_f64,
+        before_time,
+        speed_time_ratio,
+        play_start_time,
+    );
+    // 缺 `appendant.water.zip` / `appendant.lavafall.zip` 时这里没有素材，但**不能**因此整体
+    // 返回：真正的打击音轨（`sfx_wav`）也靠这趟 remux 混进视频，提前返回就等于把打击音整条
+    // 丢掉，成片只剩背景音（主 ffmpeg 那条打击轨是静音占位）。
     if played == 0 && sfx_wav.is_none() {
         return Ok(());
     }
     crate::trace_cli(&format!(
         "render:sfx-mix sources={} events={} played={} sfx_wav={} volume={}",
-        sources.len(),
+        water_src.len() + lava_src.len(),
         events.len(),
         played,
         sfx_wav.is_some(),
@@ -3316,7 +3750,9 @@ fn mix_water_sfx(
     ));
 
     // 3) 写成采样率与音轨一致的 wav
-    let water_wav = TempPath::new("water");
+    // 进水 / 受伤音效单独成一条 wav 交给最后的 remux；文件名也用 `sfx`，
+    // 和按键音轨（`sfx`）在日志与临时目录里保持一致。
+    let water_wav = TempPath::new("sfx");
     {
         let mut proc = cmd_hidden(ffmpeg)
             .args(
@@ -3352,11 +3788,12 @@ fn mix_water_sfx(
     }
     drop(water);
 
-    // 4) remux：视频流原样 copy，把进水音轨 / 打击音轨 amix 进原音轨
+    // 4) remux：视频流原样 copy，把进水音轨 / 打击音轨混进原音轨
     let mut chain = String::new();
     if sfx_wav.is_some() {
-        // 打击音轨原本是主 ffmpeg 用 `[1:a]volume=<volume_sfx>` 加进去的，这里补上同一份增益
-        chain += &format!("[2:a]volume={}[s];", volume_sfx);
+        // 打击音轨在主 ffmpeg 那一趟只是 `[1:a]volume=<volume_sfx>` 的静音占位，
+        // 真正的声音在这里补上音量与左右声道（和音乐那一路同一套「先立体声再 pan」）。
+        chain += &format!("[2:a]volume={}{}[s];", volume_sfx, sfx_channel_gain);
     }
     chain += "[1:a]";
     if force_limit {
@@ -3367,31 +3804,52 @@ fn mix_water_sfx(
     } else {
         chain += "anull";
     }
-    chain += "[w];[0:a][w]";
-    if sfx_wav.is_some() {
-        chain += "[s]amix=inputs=3:duration=first:normalize=0";
+    chain += "[w];";
+    let map = if separate_tracks {
+        // 分离音轨：音乐那条原样带过，进水与打击音只混进按键音那条（0 = 音乐、1 = 按键音）。
+        chain += "[0:a:0]anull[am];[0:a:1][w]";
+        if sfx_wav.is_some() {
+            chain += "[s]amix=inputs=3:duration=first:normalize=0[as0];";
+        } else {
+            chain += "amix=inputs=2:duration=first:normalize=0[as0];";
+        }
+        if hires {
+            chain += "[as0]anull[as]";
+        } else {
+            chain += "[as0]alimiter=limit=1.0:level=false:attack=0.1:release=1[as]";
+        }
+        " -map [am] -map [as] -metadata:s:a:1 title=sfx -metadata:s:a:1 handler_name=sfx"
     } else {
-        chain += "amix=inputs=2:duration=first:normalize=0";
-    }
-    if hires {
-        chain += "[a]";
-    } else {
-        chain += "[a0];[a0]alimiter=limit=1.0:level=false:attack=0.1:release=1[a]";
-    }
+        chain += "[0:a][w]";
+        if sfx_wav.is_some() {
+            chain += "[s]amix=inputs=3:duration=first:normalize=0";
+        } else {
+            chain += "amix=inputs=2:duration=first:normalize=0";
+        }
+        if hires {
+            chain += "[a]";
+        } else {
+            chain += "[a0];[a0]alimiter=limit=1.0:level=false:attack=0.1:release=1[a]";
+        }
+        " -map [a]"
+    };
 
+    // 第二趟（混轨）先写到旁边一个临时文件，成功后再改名回 `output_path`；
+    // 临时文件名用 `sfx` 标出「这是音轨那一步的产物」（按键音轨同样叫 sfx）。
     let mixed_path = output_path.with_extension(if hires {
-        "water.mov"
+        "sfx.mov"
     } else {
-        "water.mp4"
+        "sfx.mp4"
     });
     let args = format!(
-        "-c:a {} -c:v copy -movflags +faststart -filter_complex {} -map 0:v:0 -map [a] -f {}",
+        "-c:a {} -c:v copy -movflags +faststart -filter_complex {} -map 0:v:0{} -f {}",
         if hires {
             "pcm_f32le"
         } else {
             "aac -b:a 320k"
         },
         chain,
+        map,
         if hires { "mov" } else { "mp4" }
     );
     let mut remux = cmd_hidden(ffmpeg);
@@ -3433,9 +3891,568 @@ fn mix_water_sfx(
         )
     })?;
     crate::console!(
-        "[进水] 已把 {} 个进水音效混入视频音轨：{}",
+        "[混音] 已把 {} 个进水音效{}混入视频音轨：{}",
         played,
+        if sfx_wav.is_some() { "与打击音轨" } else { "" },
         output_path.display()
     );
     Ok(())
+}
+
+/// 演出动画默认值里属于八套演出的那些键的前缀。
+///
+/// 只有这些键来自 `assets/chart-animation.toml`：前端 `model.ts` 里那份字面量是
+/// 「文件读不到」时的兜底，两边各写各的迟早会不一致，所以启动时按这些前缀整批覆盖。
+const CHART_ANIMATION_PREFIXES: [&str; 9] = [
+    "xuejiangSp",
+    "baoyingSp",
+    "jingluanSp",
+    "qzkagoSp",
+    "clockParadoxSp",
+    "mopemopeSp",
+    "message",
+    "rrSp",
+    "rrHitFx",
+];
+
+/// 八套演出动画的默认值（扁平的一个 JSON 对象，键名与 `RenderConfig` 的字段同名）。
+///
+/// 默认值的唯一来源是 `assets/chart-animation.toml`：`RenderConfig::default()` 从
+/// `dps::config::Config::default()` 取，后者又读那个文件。前端启动时拉一次，覆盖自己那份。
+#[tauri::command]
+pub fn chart_animation_defaults() -> serde_json::Value {
+    let Ok(serde_json::Value::Object(all)) = serde_json::to_value(RenderConfig::default()) else {
+        return serde_json::Value::Object(serde_json::Map::new());
+    };
+    let picked = all
+        .into_iter()
+        .filter(|(key, _)| CHART_ANIMATION_PREFIXES.iter().any(|p| key.starts_with(p)))
+        .collect::<serde_json::Map<_, _>>();
+    serde_json::Value::Object(picked)
+}
+
+/// 八套演出在 `assets/chart-animation.toml` 里所属的表：`RenderConfig` 的键名去掉族名、
+/// 再摘掉 `Sp` 就是表里的键（`xuejiangSpFakeNotes` → `[xuejiang] fakeNotes`，
+/// `rrHitFxColor` → `[rr] hitFxColor`）。
+const CHART_ANIMATION_FAMILIES: [(&str, &str); 8] = [
+    ("xuejiang", "xuejiang"),
+    ("baoying", "baoying"),
+    ("jingluan", "jingluan"),
+    ("qzkago", "qzkago"),
+    ("clockParadox", "clockParadox"),
+    ("mopemope", "mopemope"),
+    ("message", "message"),
+    ("rr", "rr"),
+];
+
+/// 把调试窗口调好的八套演出参数写回 `assets/chart-animation.toml`，返回写到的文件。
+///
+/// 只替换现有键的**值**：文件里每个键上面都有一行说明，整篇重新序列化会把注释全丢掉。
+/// 落盘前先按 `dps::chart_animation::ChartAnimation` 反序列化一遍（`deny_unknown_fields`
+/// 加上全字段必填），拼坏了当场报错、不覆盖原文件。
+///
+/// 默认值在引擎里是启动时读一次、之后用缓存，所以写完要重启程序才生效。
+#[tauri::command]
+pub async fn save_chart_animation(
+    config: RenderConfig,
+) -> Result<String, tauri::ipc::InvokeError> {
+    crate::wrap_async(async move { write_chart_animation(&config) }).await
+}
+
+fn write_chart_animation(config: &RenderConfig) -> Result<String> {
+    let path = dps::chart_animation::source_path().context("找不到 assets/chart-animation.toml")?;
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("读取 {} 失败", path.display()))?;
+    let values = chart_animation_values(config);
+    let patched = patch_chart_animation(&text, &values);
+    let _: dps::chart_animation::ChartAnimation =
+        toml::from_str(&patched).context("改完的 chart-animation.toml 解析不了，没有写盘")?;
+    std::fs::write(&path, patched).with_context(|| format!("写入 {} 失败", path.display()))?;
+    Ok(path.display().to_string())
+}
+
+/// 从渲染配置里挑出八套演出的参数，整理成 `表名 → 键名 → 值`。
+fn chart_animation_values(config: &RenderConfig) -> FxHashMap<String, FxHashMap<String, toml::Value>> {
+    let mut out: FxHashMap<String, FxHashMap<String, toml::Value>> = FxHashMap::default();
+    let Ok(serde_json::Value::Object(all)) = serde_json::to_value(config) else {
+        return out;
+    };
+    for (key, value) in all {
+        let Some((table, rest)) = CHART_ANIMATION_FAMILIES.iter().find_map(|(family, table)| {
+            key.strip_prefix(family).map(|rest| (*table, rest))
+        }) else {
+            continue;
+        };
+        let rest = rest.strip_prefix("Sp").unwrap_or(rest);
+        let Some(name) = lower_first(rest) else {
+            continue;
+        };
+        let Some(value) = json_to_toml(&value) else {
+            continue;
+        };
+        out.entry(table.to_string()).or_default().insert(name, value);
+    }
+    out
+}
+
+/// `FakeNotes` → `fakeNotes`；空串（键名就是族名本身）返回 `None`。
+fn lower_first(text: &str) -> Option<String> {
+    let mut chars = text.chars();
+    let first = chars.next()?;
+    Some(first.to_lowercase().chain(chars).collect())
+}
+
+/// JSON 值转 TOML 值，与全局配置同一套写法：浮点最多三位小数（f32 抬成 f64 会带一长串
+/// 尾巴），整数保持整数（`burstCombo = 240` 不该写成 `240.0`），颜色统一成大写 `#RRGGBB`
+/// （`colorA` / `colorB` / `hitFxColor` 都按色号存，旧文件里的三浮点数组仍然读得懂）。
+fn json_to_toml(value: &serde_json::Value) -> Option<toml::Value> {
+    use serde_json::Value as Json;
+    Some(match value {
+        Json::Bool(it) => toml::Value::Boolean(*it),
+        Json::Number(it) => match it.as_i64() {
+            Some(int) => toml::Value::Integer(int),
+            None => toml::Value::Float(crate::common::round_float(it.as_f64()?)),
+        },
+        Json::String(it) => match color_text(it) {
+            Some(hex) => toml::Value::String(hex),
+            None => toml::Value::String(it.clone()),
+        },
+        Json::Array(items) => toml::Value::Array(items.iter().filter_map(json_to_toml).collect()),
+        Json::Null | Json::Object(_) => return None,
+    })
+}
+
+/// 颜色统一写成大写色号；不像颜色的字符串原样返回。
+fn color_text(text: &str) -> Option<String> {
+    let rgb = crate::color_hex::from_hex(text)?;
+    Some(crate::color_hex::to_hex(&rgb))
+}
+
+/// 按 `表名 → 键名 → 新值` 逐行改写 TOML 文本，注释、空行与键的顺序原样保留。
+fn patch_chart_animation(
+    text: &str,
+    values: &FxHashMap<String, FxHashMap<String, toml::Value>>,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut table = String::new();
+    for line in text.split_inclusive('\n') {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let trimmed = body.trim_start();
+        let indent = &body[..body.len() - trimmed.len()];
+        if let Some(name) = trimmed.strip_prefix('[').and_then(|it| it.split(']').next()) {
+            table = name.trim().to_string();
+            out.push_str(line);
+            continue;
+        }
+        let replaced = trimmed.split_once('=').and_then(|(key, rest)| {
+            let name = key.trim();
+            let value = values.get(&table)?.get(name)?;
+            let mut line = format!("{indent}{name} = {value}");
+            if let Some(comment) = split_comment(rest) {
+                line.push(' ');
+                line.push_str(comment.trim_end());
+            }
+            Some(line)
+        });
+        match replaced {
+            Some(mut line) => {
+                if line.ends_with('\n') {
+                    line.pop();
+                }
+                out.push_str(&line);
+                out.push('\n');
+            },
+            None => out.push_str(line),
+        }
+    }
+    out
+}
+
+/// 从 TOML 一行的「等号后面」里切出注释：只认引号外的 `#`
+/// （`hitFxColor = "#FBA373"` 的值里就有一个 `#`，找第一个 `#` 会把值本身切断）。
+fn split_comment(rest: &str) -> Option<&str> {
+    let mut quoted = false;
+    let mut escaped = false;
+    for (offset, ch) in rest.char_indices() {
+        match ch {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '#' if !quoted => return Some(&rest[offset..]),
+            _ => {},
+        }
+    }
+    None
+}
+
+/// 调试窗口预览要额外灌进网页版引擎的一个附带资源包。
+///
+/// 网页版引擎读不到磁盘（`appendant::entry`、`ResourcePack::from_path` 在 wasm 上都改查
+/// wasm 的内存文件表），所以特殊演出的贴图与皮肤得由调试窗口先读成字节、按
+/// `<prefix>/<name>/<包内路径>` 挂到 `__dprw_files` 上。
+#[derive(Serialize)]
+pub struct DebugPreviewPack {
+    /// 包名（`appendant.spas` 这类）
+    pub name: String,
+    /// 内存文件表里的目录：演出包是 `appendant`，皮肤包是 `respack`
+    pub prefix: String,
+    /// 包里的文件（`/` 分隔的包内路径）
+    pub files: Vec<String>,
+    /// 磁盘上包在不在、必需的文件齐不齐；不齐时引擎只会看到「没素材」，界面据此提示
+    pub present: bool,
+}
+
+/// 调试窗口左侧预览要用的东西。
+#[derive(Serialize)]
+pub struct DebugPreview {
+    /// 引擎配置 JSON（`RenderConfig::to_config` 再序列化），交给播放页的 `wm_set_config`
+    pub config: String,
+    /// 强开族开关之后的 `RenderConfig`：调试窗口拿它替换本地配置，之后每次推参数都带着
+    /// 正确的族开关与演出皮肤，不必再按谱面名算一遍。
+    pub render: serde_json::Value,
+    /// 要摊进网页版引擎的附带资源包（没给谱面路径时是空的）
+    pub packs: Vec<DebugPreviewPack>,
+}
+
+/// 把渲染配置翻成引擎配置的 JSON，给 DPDebugger 左侧那个网页版播放器（`wm_set_config`）用。
+///
+/// 走的是渲染同一条 `to_config()`：调试窗口里看到的画面必须和成片一致，
+/// 在调试窗口里另拼一份配置会让「调好了但渲染出来不一样」。
+///
+/// 成片那两条路径（CLI 与 stdin）会按输入文件名强开特殊演出，这里同样按 `path` 强开 ——
+/// 不然调试窗口里那八套演出全是关着的，什么都看不到。`path` 为空（后面推参数时）就只做
+/// 序列化与资源包之外的换算。
+#[tauri::command]
+pub fn debug_preview_config(config: RenderConfig, path: Option<String>) -> DebugPreview {
+    let mut config = config;
+    let packs = path
+        .as_deref()
+        .map(|path| apply_debug_animations(&mut config, Path::new(path)))
+        .unwrap_or_default();
+    let render = serde_json::to_value(&config).unwrap_or_else(|err| {
+        error!("[调试窗口] 配置序列化失败：{err}");
+        serde_json::Value::Null
+    });
+    let config = serde_json::to_string(&config.to_config()).unwrap_or_else(|err| {
+        error!("[调试窗口] 配置序列化失败：{err}");
+        "{}".to_owned()
+    });
+    DebugPreview { config, render, packs }
+}
+
+/// 调试窗口版的族开关：判据与成片一样，但**演出皮肤钉的是内存文件表里的目录名**。
+///
+/// 网页版引擎读不到磁盘上的包，报应 / Rr 那份皮肤只能由前端把包摊进内存表；包不在就退回
+/// 内置默认皮肤 —— `Resource::new` 加载皮肤失败是硬错误，整个场景会建不起来。
+/// 返回这一族要摊的包，`files` 由调用方按 `<prefix>/<name>/<file>` 拼成键名。
+fn apply_debug_animations(config: &mut RenderConfig, path: &Path) -> Vec<DebugPreviewPack> {
+    config.xuejiang_sp = is_xuejiang_sp_chart(path);
+    config.jingluan_sp = is_jingluan_sp_chart(path);
+    config.mopemope_sp = is_mopemope_sp_chart(path);
+    config.message_sp = is_message_chart(path);
+    config.qzkago_sp = is_qzkago_chart(path);
+    config.clock_paradox_sp = is_clock_paradox_chart(path);
+    config.baoying_sp = is_baoying_sp_chart(path);
+    config.rr_sp = is_rr_chart(path);
+    let mut packs = Vec::new();
+    let mut skin: Option<&str> = None;
+    if config.baoying_sp {
+        let pack = debug_preview_pack(dps::core::appendant::RETRI, "respack", dps::core::appendant::SKIN_FILES);
+        skin = pack.present.then_some(dps::core::appendant::RETRI);
+        packs.push(pack);
+    }
+    if config.rr_sp {
+        // 背景、方形粒子、打击特效色与成片一致，只有皮肤换成内存表里的那份
+        apply_rr_look(config);
+        let pack = debug_preview_pack(dps::core::appendant::RR, "respack", dps::core::appendant::SKIN_FILES);
+        skin = pack.present.then_some(dps::core::appendant::RR);
+        packs.push(pack);
+    }
+    if config.jingluan_sp {
+        packs.push(debug_preview_pack(dps::core::appendant::SPAS, "appendant", dps::core::appendant::SPAS_FILES));
+    }
+    if config.qzkago_sp {
+        packs.push(debug_preview_pack(dps::core::appendant::QZK, "appendant", dps::core::appendant::QZK_FILES));
+    }
+    if config.clock_paradox_sp {
+        packs.push(debug_preview_pack(dps::core::appendant::CP, "appendant", dps::core::appendant::CP_FILES));
+    }
+
+    if config.message_sp {
+        packs.push(debug_preview_pack(dps::core::appendant::MESSAGE, "appendant", dps::core::appendant::MESSAGE_FILES));
+    }
+    // 没有专属皮肤（普通谱面，或者报应 / Rr 的包不在）时用官方皮肤包：桌面端成片本来就是
+    // 这个默认（`default_respack_path` 先找 `appendant.official`），网页版读不到 exe 旁边的
+    // `appendant/`，只能由预览把这一份摊进内存表。包不在就退回编进 `assets` 的内置皮肤。
+    if skin.is_none() {
+        let pack = debug_preview_pack(
+            dps::core::appendant::OFFICIAL,
+            "respack",
+            dps::core::appendant::SKIN_FILES,
+        );
+        if pack.present {
+            skin = Some(dps::core::appendant::OFFICIAL);
+            packs.push(pack);
+        }
+    }
+    config.res_pack_path = skin.map(|name| format!("respack/{name}"));
+    packs
+}
+
+/// 一个要在预览里摊进内存文件表的包：列出它的文件，并标出磁盘上齐不齐。
+pub(crate) fn debug_preview_pack(name: &str, prefix: &str, required: &[&'static str]) -> DebugPreviewPack {
+    let pack = crate::common::appendant_dir()
+        .ok()
+        .and_then(|dir| dps::core::appendant::pack_in(&dir, name));
+    let present = pack
+        .as_deref()
+        .is_some_and(|pack| dps::core::appendant::has_files(pack, required));
+    let files = pack
+        .as_deref()
+        .map(dps::core::appendant::entry_names)
+        .unwrap_or_default();
+    DebugPreviewPack {
+        name: name.to_owned(),
+        prefix: prefix.to_owned(),
+        files,
+        present,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 改写只换值：键上面的说明、键的顺序、缩进都留着；字符串里的 `#` 不是注释。
+    #[test]
+    fn chart_animation_patch_keeps_comments() {
+        let text = "\
+# 雪降 SP
+[xuejiang]
+# 伪造分数用的音符数
+fakeNotes = 1.0
+burstCombo = 1
+diffFake = \"IN Lv.I2\"
+
+[rr]
+# 打击特效颜色
+hitFxColor = \"#000000\"
+hitFxScale = 1.0
+";
+        let mut xuejiang = FxHashMap::default();
+        xuejiang.insert("fakeNotes".to_string(), toml::Value::Float(305.0));
+        xuejiang.insert("burstCombo".to_string(), toml::Value::Integer(240));
+        xuejiang.insert("diffFake".to_string(), toml::Value::String("SP Lv.?".into()));
+        let mut rr = FxHashMap::default();
+        rr.insert("hitFxColor".to_string(), toml::Value::String("#FBA373".into()));
+        let mut values: FxHashMap<String, FxHashMap<String, toml::Value>> = FxHashMap::default();
+        values.insert("xuejiang".to_string(), xuejiang);
+        values.insert("rr".to_string(), rr);
+
+        let patched = patch_chart_animation(text, &values);
+
+        assert!(patched.contains("# 伪造分数用的音符数"));
+        assert!(patched.contains("fakeNotes = 305.0"));
+        assert!(patched.contains("burstCombo = 240"));
+        assert!(patched.contains("diffFake = \"SP Lv.?\""));
+        // 值里带 `#` 的颜色不能被当成注释切掉
+        assert!(patched.contains("hitFxColor = \"#FBA373\""));
+        assert!(patched.contains("# 打击特效颜色"));
+        // 没给新值的键原样留着
+        assert!(patched.contains("hitFxScale = 1.0"));
+        // 行数不变（没有多余的换行被塞进来或吞掉）
+        assert_eq!(patched.lines().count(), text.lines().count());
+    }
+
+    /// 颜色键在配置里是 `#RRGGBB`，写回文件也按色号（大写），不再变回三浮点数组；
+    /// 浮点最多三位小数。
+    #[test]
+    fn chart_animation_values_write_hex_colors() {
+        let values = chart_animation_values(&RenderConfig::default());
+
+        assert!(matches!(
+            values.get("mopemope").and_then(|it| it.get("colorA")),
+            Some(toml::Value::String(text)) if *text == text.to_uppercase() && text.len() == 7
+        ));
+        assert!(matches!(
+            values.get("rr").and_then(|it| it.get("hitFxColor")),
+            Some(toml::Value::String(text)) if text.starts_with('#')
+        ));
+        for value in values.values().flat_map(|table| table.values()) {
+            // 颜色、文字键是字符串，只校验浮点
+            let toml::Value::Float(it) = value else { continue };
+            assert!(
+                (*it * 1000.).round() / 1000. == *it,
+                "浮点没收到三位小数：{value}"
+            );
+        }
+    }
+
+    /// `to_config()` 里手写了几百行映射，漏一个键就是「界面能改、渲染不认」而且不报错。
+    ///
+    /// 这里把每个键换成一个不同的值再映射一遍：引擎侧同名的键跟着变，才算真的透传。
+    /// 只比同名键 —— 分辨率、编码器这些渲染专有键引擎里本来就没有。
+    #[test]
+    fn to_config_passes_every_key() {
+        let base_config = RenderConfig::default();
+        let base_engine = serde_json::to_value(base_config.to_config()).expect("引擎配置序列化");
+        let base_self = serde_json::to_value(&base_config).expect("渲染配置序列化");
+        let base_self = base_self.as_object().expect("渲染配置是对象");
+        // `offset` 只走谱面信息（`ChartInfo.offset`）：`RenderView` 的 `buildParams()` 会把它覆盖进 `info`，
+        // 引擎再加 `config.offset` 就叠两次（见 `CONFIG_INFO_ONLY` 的注释），所以这里只留它一个。
+        const NOT_WIRED: &[&str] = &["offset"];
+        let mut dead = Vec::new();
+        let mut untested = Vec::new();
+        for (key, value) in base_self {
+            let Some(engine_base) = base_engine.get(key.as_str()) else { continue };
+            let mut tested = false;
+            let mut passed = false;
+            for bumped in perturb(value) {
+                let mut raw = serde_json::Value::Object(base_self.clone());
+                raw[key.as_str()] = bumped;
+                let Ok(rc) = serde_json::from_value::<RenderConfig>(raw) else { continue };
+                tested = true;
+                let engine = serde_json::to_value(rc.to_config()).expect("引擎配置序列化");
+                if engine.get(key.as_str()) != Some(engine_base) {
+                    passed = true;
+                    break;
+                }
+            }
+            if !passed {
+                if tested {
+                    dead.push(key.clone());
+                } else {
+                    untested.push(key.clone());
+                }
+            }
+        }
+        dead.retain(|key| !NOT_WIRED.contains(&key.as_str()));
+        assert!(dead.is_empty(), "这些键没有传进 dps::config::Config：{dead:?}");
+        // 枚举词、色号这类「随便改就反序列化失败」的键不该占多数，否则这条测试就形同虚设
+        assert!(
+            untested.len() * 4 < base_self.len(),
+            "太多键没法验证（{} / {}）：{untested:?}",
+            untested.len(),
+            base_self.len()
+        );
+    }
+
+    /// 给一个 JSON 值找几个「不同且大概率合法」的取值；反序列化失败的由调用方跳过。
+    fn perturb(value: &serde_json::Value) -> Vec<serde_json::Value> {        use serde_json::Value;
+        match value {
+            Value::Bool(it) => vec![Value::Bool(!it)],
+            Value::Number(it) => {
+                let mut out = Vec::new();
+                if let Some(n) = it.as_i64() {
+                    out.push(Value::from(n + 7));
+                    out.push(Value::from(n / 2));
+                }
+                if it.as_f64().is_some() {
+                    out.push(Value::from(it.as_f64().unwrap() * 0.5 + 0.125));
+                    out.push(Value::from(it.as_f64().unwrap() + 0.75));
+                }
+                out
+            }
+            Value::String(it) => vec![Value::String(format!("{it}x")), Value::String(String::new())],
+            Value::Array(items) => {
+                let mut out = Vec::new();
+                for (index, item) in items.iter().enumerate() {
+                    for bumped in perturb(item) {
+                        let mut next = items.clone();
+                        next[index] = bumped;
+                        out.push(Value::Array(next));
+                    }
+                }
+                out
+            }
+            Value::Null => vec![Value::String("x".into())],
+            Value::Object(_) => Vec::new(),
+        }
+    }
+
+    /// `config.toml` 是 CLI 的默认值表：缺键会自动回退到 `Default`，但写旧/写错的值不会自己修。
+    #[test]
+    fn cli_config_toml_matches_default() {
+        let parsed: RenderConfig =
+            toml::from_str(include_str!("../config.toml")).expect("config.toml 解析失败");
+        let parsed = serde_json::to_value(&parsed).expect("序列化");
+        let default = serde_json::to_value(RenderConfig::default()).expect("序列化");
+        let mut diff = Vec::new();
+        // CLI 渲染有意与界面默认不同：压掉加载画面、默认开激进谱面
+        const CLI_ONLY: &[&str] = &["aggressiveChart", "renderLoading"];
+        for (key, value) in parsed.as_object().expect("对象") {
+            if let Some(want) = default.get(key) {
+                if want != value && !CLI_ONLY.contains(&key.as_str()) {
+                    diff.push(format!("{key}: 文件里是 {value}，Default 是 {want}"));
+                }
+            }
+        }
+        assert!(
+            diff.is_empty(),
+            "config.toml 与 RenderConfig::default() 不一致：\n{}",
+            diff.join("\n")
+        );
+    }
+
+    /// 引擎 `Config` 新增字段而 `RenderConfig` 没有对应键时，界面上永远改不到它。
+    /// 引擎内部用、不打算露给用户的键写进白名单。
+    #[test]
+    fn engine_keys_are_all_reachable() {
+        const ALLOWED: &[&str] = &[
+            // 播放器 / 交互：DPR 不模拟这些
+            "audioBufferSize",
+            "autoplay",
+            "doubleClickToPause",
+            "enterAnimation",
+            "fullscreenMode",
+            "interactive",
+            "lowResolutionMode",
+            "mods",
+            "mpAddress",
+            "mpEnabled",
+            "offlineMode",
+            "rotationMode",
+            "showAcc",
+            "touchDebug",
+            "volumeBgm",
+            // 演出：由 assets/chart-animation.toml 经 chart_animation_values 注入
+            "baoyingSpMode",
+            "jingluanSpMode",
+            "messageSpMode",
+            "mopemopeSpMode",
+            "xuejiangSpMode",
+            // 判定偏移：DPR 用界面自己的 judge_offset
+            "adjust_time_new",
+        ];
+        let engine = serde_json::to_value(dps::config::Config::default()).expect("引擎配置序列化");
+        let dpr = serde_json::to_value(RenderConfig::default()).expect("渲染配置序列化");
+        let engine = engine.as_object().expect("对象");
+        let dpr = dpr.as_object().expect("对象");
+        let missing: Vec<&str> = engine
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !dpr.contains_key(*key) && !ALLOWED.contains(key))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "这些引擎参数没有对应的渲染配置：{missing:?}"
+        );
+    }
+
+    /// 前端只存一份默认值：`DPR/src/config/defaults.json`，由这里从 `Default` 生成。
+    /// 改了默认值后跑 `DPR_WRITE_DEFAULTS=1 cargo test -p dpr defaults_json_matches_rust_default` 重写。
+    #[test]
+    fn defaults_json_matches_rust_default() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../src/config/defaults.json");
+        let current = serde_json::to_string_pretty(&RenderConfig::default()).expect("序列化") + "\n";
+        if std::env::var("DPR_WRITE_DEFAULTS").is_ok() {
+            std::fs::write(path, current).expect("写 defaults.json");
+            return;
+        }
+        let saved = std::fs::read_to_string(path).expect("读 defaults.json");
+        assert_eq!(
+            saved, current,
+            "defaults.json 与 RenderConfig::default() 不一致，跑 DPR_WRITE_DEFAULTS=1 cargo test 重新生成"
+        );
+    }
 }

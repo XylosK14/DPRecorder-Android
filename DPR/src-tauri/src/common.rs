@@ -1,4 +1,4 @@
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -338,14 +338,6 @@ fn ensure_subdir(dir: PathBuf) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// DPR（录制与渲染这条线）用的临时目录：临时目录根下的 `DPR`。
-///
-/// 调用方把中间产物先写这里，成型后再搬进输出目录 —— 转换半路失败时输出目录里
-/// 不会留下半套文件，大文件的中间产物也能指到别的盘上。
-pub fn get_temp_dir() -> Result<PathBuf> {
-    ensure_subdir(temp_root()?.join("DPR"))
-}
-
 /// DPE（谱面编辑这条线）用的临时目录：临时目录根下的 `DPE`。
 ///
 /// 主要用来缓存解包出来的谱面文件（谱面目录与 `.pez` 都要先摊成一堆文件才好改）。
@@ -365,6 +357,18 @@ pub const DPE_NOISE_DIR: &str = "noisePlayer";
 /// 谱面修改的产物目录：`<dpe>/modify`。
 pub const DPE_MODIFY_DIR: &str = "modify";
 
+/// 分数计算器的产物目录：`<dpe>/score`。
+pub const DPE_SCORE_DIR: &str = "score";
+
+/// 编辑窗口的工作目录：`<dpe>/editor`。
+///
+/// 编辑窗口加载本地谱面时先复制一份到它下面的 [`EDITOR_CHARTS_DIR`]，之后的编辑只动副本，
+/// 原文件保持不动。
+pub const DPE_EDITOR_DIR: &str = "editor";
+
+/// 编辑窗口的谱面目录：`<dpe>/editor/charts`，加载进来的谱面摊在这里。
+pub const EDITOR_CHARTS_DIR: &str = "charts";
+
 /// DPE 的输出根（没有就建）。
 pub fn dpe_output_root() -> Result<PathBuf> {
     let exe_dir = exe_dir().ok_or_else(|| anyhow!("failed to locate exe dir"))?;
@@ -381,6 +385,187 @@ pub fn dpe_output_dir(sub: &str) -> Result<PathBuf> {
 /// 它是 DPE 的产物（谱面 `.pez`，不是渲染视频），所以放在 `<程序目录>/dpe` 之下。
 pub fn noise_player_dir() -> Result<PathBuf> {
     dpe_output_dir(DPE_NOISE_DIR)
+}
+
+/// 编辑窗口的工作目录：**`<dpe>/editor`**（没有就建）。
+pub fn editor_dir() -> Result<PathBuf> {
+    dpe_output_dir(DPE_EDITOR_DIR)
+}
+
+/// 编辑窗口的谱面目录：**`<dpe>/editor/charts`**（没有就建）。
+///
+/// 加载进来的谱面摊在这里；`editor/` 底下留给编辑过程自己的东西（中间产物、
+/// 导出草稿之类），不和用户看得到的那份谱面列表混在一层。
+pub fn editor_charts_dir() -> Result<PathBuf> {
+    ensure_subdir(editor_dir()?.join(EDITOR_CHARTS_DIR))
+}
+
+/// 导出目录的目录名：草稿导出的 `.pez` 就落在 `<dpe>/editor/output`。
+pub const EDITOR_OUTPUT_DIR: &str = "output";
+
+/// 编辑窗口的导出目录：**`<dpe>/editor/output`**（没有就建）。
+pub fn editor_output_dir() -> Result<PathBuf> {
+    ensure_subdir(editor_dir()?.join(EDITOR_OUTPUT_DIR))
+}
+
+/// 把一份谱面摊进编辑窗口的谱面目录，返回解包后目录的绝对路径。
+///
+/// 编辑窗口要动的是摊开的文件（谱面 + 曲绘 + 音频），所以这里**总是落在目录上**：
+/// 源是目录就整棵复制，源是 `.pez`（zip 包）就解压成去掉扩展名的同名目录。
+/// 重名时另起名字（`名字 (2)`），不覆盖已经存在的目录。
+pub fn stage_chart_in_editor(src: &Path) -> Result<PathBuf> {
+    let dir = editor_charts_dir()?;
+    stage_chart_into(src, &dir)
+}
+
+/// 把一份谱面摊进 `dir`（[`stage_chart_in_editor`] 的落点由调用方给，测试用）。
+pub fn stage_chart_into(src: &Path, dir: &Path) -> Result<PathBuf> {
+    if !src.exists() {
+        bail!("{} does not exist", src.display());
+    }
+    let name = src
+        .file_name()
+        .ok_or_else(|| anyhow!("cannot stage {}: no file name", src.display()))?;
+    if src.is_dir() {
+        let dest = unique_path(dir, Path::new(name), true);
+        copy_dir_all(src, &dest)?;
+        return Ok(dest);
+    }
+    // 文件：按 zip 解包。`.pez` 就是 zip，解出来的目录名与包名去掉 `.pez` 后一致，
+    // 引擎那边认目录也认包，两种取到的是同一份谱面。
+    let stem = src
+        .file_stem()
+        .ok_or_else(|| anyhow!("cannot stage {}: no file stem", src.display()))?;
+    let dest = unique_path(dir, Path::new(stem), true);
+    extract_zip(src, &dest)?;
+    Ok(dest)
+}
+
+/// 把 zip 整个解到 `to`。包里的绝对路径与 `..` 由 `enclosed_name` 挡掉。
+fn extract_zip(from: &Path, to: &Path) -> Result<()> {
+    let file =
+        std::fs::File::open(from).with_context(|| format!("打不开谱面 {}", from.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("{} 不是合法的谱面包", from.display()))?;
+    std::fs::create_dir_all(to)?;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let Some(rel) = entry.enclosed_name() else {
+            continue;
+        };
+        let dest = to.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&dest)?;
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut out = std::fs::File::create(&dest)?;
+        std::io::copy(&mut entry, &mut out)?;
+    }
+    Ok(())
+}
+
+/// 编辑窗口解包出来的谱面包：`<dpe>/editor/unpacked`。
+///
+/// 素材库把 `.pez` / `.zip` 按包里的层级摊成文件夹，摊出来的文件就得有个落脚处：这里只是
+/// 缓存，删掉不丢原包（重新导入会再解一次），素材库里记的也是这里的路径。
+pub const EDITOR_UNPACKED_DIR: &str = "unpacked";
+
+/// 解包缓存目录（没有就建）。
+pub fn editor_unpacked_dir() -> Result<PathBuf> {
+    ensure_subdir(editor_dir()?.join(EDITOR_UNPACKED_DIR))
+}
+
+/// 把 `.pez` / `.zip` 解到 [`editor_unpacked_dir`]，返回解出来的那个目录。
+///
+/// 目录名是「包名 + 路径哈希」：同名的包放在不同目录里不会互相盖掉，同一个包重复导入则总
+/// 落到同一个目录 —— 素材库里记的就是这里的路径，重导一次等于刷新内容。
+pub fn unpack_editor_archive(archive: &Path) -> Result<PathBuf> {
+    let stem = archive
+        .file_stem()
+        .map(|it| it.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dest = editor_unpacked_dir()?
+        .join(format!("{}-{:08x}", safe_file_name(&stem), path_hash(archive)));
+    if dest.exists() {
+        // 包可能换过内容：整棵重解，免得旧条目留在缓存里
+        std::fs::remove_dir_all(&dest)
+            .with_context(|| format!("清空解包缓存失败：{}", dest.display()))?;
+    }
+    extract_zip(archive, &dest)?;
+    Ok(dest)
+}
+
+/// 文件名里不能出现的字符（Windows 的 `\/:*?"<>|` 与控制字符）换成 `_`，再去掉结尾的点和空格。
+pub fn safe_file_name(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if (c as u32) < 0x20 => '_',
+            c => c,
+        })
+        .collect();
+    let len = out.trim_end_matches(['.', ' ']).len();
+    out.truncate(len);
+    if out.is_empty() {
+        out.push('_');
+    }
+    out
+}
+
+/// 路径的 FNV-1a 哈希：只用来给解包目录起名，换个位置就是另一个目录，够用。
+fn path_hash(path: &Path) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in path.to_string_lossy().to_lowercase().bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// `dir/name`；已经有同名文件（或目录）时换成 `dir/名字 (2).ext`、`(3)` ……
+fn unique_path(dir: &Path, name: &Path, is_dir: bool) -> PathBuf {
+    let candidate = dir.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let (stem, ext) = if is_dir {
+        (name.to_string_lossy().to_string(), String::new())
+    } else {
+        (
+            name.file_stem()
+                .map(|stem| stem.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            name.extension()
+                .map(|ext| format!(".{}", ext.to_string_lossy()))
+                .unwrap_or_default(),
+        )
+    };
+    for n in 2..1000 {
+        let candidate = dir.join(format!("{stem} ({n}){ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(name)
+}
+
+fn copy_dir_all(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        if src.is_dir() {
+            copy_dir_all(&src, &dst)?;
+        } else {
+            std::fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn test_output_dir(dir: PathBuf) -> Result<()> {
@@ -540,9 +725,51 @@ pub fn get_tasks_file() -> Result<PathBuf> {
 /// 不会出现「两份数据看起来相等、写出来却不一样」。
 fn config_table<T: Serialize>(value: &T, default: &T) -> Result<toml::Value> {
     let mut table: toml::Value = toml::from_str(&toml::to_string(value)?)?;
-    let reference: toml::Value = toml::from_str(&toml::to_string(default)?)?;
+    let mut reference: toml::Value = toml::from_str(&toml::to_string(default)?)?;
+    // 先取整再比较：两边取同样的位数，`0.15` 与 `0.15000000596046448` 才不会一边留下、一边被当成改动
+    round_floats(&mut table);
+    round_floats(&mut reference);
     strip_default(&mut table, &reference);
     Ok(table)
+}
+
+/// 配置里的浮点值最多留三位小数。
+///
+/// 配置读进内存是 f32，写成 TOML / JSON 时被抬成 f64，`0.15` 就变成 `0.15000000596046448`。
+/// 三位小数对渲染参数足够：颜色最终按 8 位色深算（见 [`color8`]），舍入误差不到半个色阶。
+pub fn round_float(value: f64) -> f64 {
+    (value * 1000.).round() / 1000.
+}
+
+/// 递归把 TOML 表里的浮点值取到三位小数（整数、字符串、日期不动）。
+pub fn round_floats(value: &mut toml::Value) {
+    match value {
+        toml::Value::Float(it) => *it = round_float(*it),
+        toml::Value::Array(items) => items.iter_mut().for_each(round_floats),
+        toml::Value::Table(table) => table.iter_mut().for_each(|(_, value)| round_floats(value)),
+        _ => {}
+    }
+}
+
+/// 递归把 JSON 里的浮点值取到三位小数（整数不动）。
+pub fn round_floats_json(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Number(number) => {
+            // 整数（采样数、复制次数、分辨率……）不能被抹成浮点
+            if number.is_i64() || number.is_u64() {
+                return;
+            }
+            let Some(it) = number.as_f64() else {
+                return;
+            };
+            if let Some(rounded) = serde_json::Number::from_f64(round_float(it)) {
+                *number = rounded;
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(round_floats_json),
+        serde_json::Value::Object(object) => object.values_mut().for_each(round_floats_json),
+        _ => {}
+    }
 }
 
 /// 递归删掉与默认值相同的项：子表继续往下比，数组和标量整块比。
@@ -578,6 +805,10 @@ pub fn strip_default_json(actual: &mut serde_json::Value, reference: &serde_json
 }
 
 fn same_value(a: &toml::Value, b: &toml::Value) -> bool {
+    // 颜色一头是色号、一头是三分量数组（旧文件）：两种写法认成同一种颜色（见 `color_hex`）
+    if let (Some(a), Some(b)) = (toml_color_key(a), toml_color_key(b)) {
+        return a == b;
+    }
     match (a, b) {
         (toml::Value::Float(a), toml::Value::Float(b)) => floats_close(*a, *b),
         (toml::Value::Array(a), toml::Value::Array(b)) => {
@@ -598,6 +829,10 @@ fn array_floats(values: &[toml::Value]) -> Option<Vec<f64>> {
 }
 
 fn same_json(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    // 与 `same_value` 同理：色号与三分量数组认成同一种颜色（旧 `tasks.json` 里还是数组）
+    if let (Some(a), Some(b)) = (json_color_key(a), json_color_key(b)) {
+        return a == b;
+    }
     match (a, b) {
         (serde_json::Value::Number(a), serde_json::Value::Number(b)) => match (a.as_f64(), b.as_f64()) {
             (Some(a), Some(b)) => floats_close(a, b),
@@ -630,10 +865,45 @@ fn same_color(a: Option<&[f64]>, b: Option<&[f64]>) -> Option<bool> {
     Some(a.iter().zip(b).all(|(a, b)| color8(*a) == color8(*b)))
 }
 
-fn color8(value: f64) -> i32 {
+pub(crate) fn color8(value: f64) -> i32 {
     // 加一点地板再取整：默认值是以十进制写出来的（`0.9` 存成 f32 是 0.89999998，
     // 乘 255 得 229.49999），正好卡在两档中间；不加这点就会和 `230/255` 判成不同的颜色
     (value * 255. + 1e-3).round() as i32
+}
+
+/// 一个 TOML 值如果是颜色，换成统一的色号写法（`#rrggbb`），方便与另一种写法比较。
+///
+/// 配置里的颜色读进来是三分量数组，落盘是色号（见 [`crate::color_hex`]）；比「与默认值是否相同」
+/// 时两边写法可能不一样 —— 旧的 `presets.toml` / `tasks.json` 里存的还是数组。
+fn toml_color_key(value: &toml::Value) -> Option<String> {
+    match value {
+        toml::Value::String(it) => crate::color_hex::from_hex(it).map(|rgb| crate::color_hex::to_hex(&rgb)),
+        toml::Value::Array(items) => {
+            let floats: Vec<f64> = items.iter().map(|it| it.as_float()).collect::<Option<_>>()?;
+            color_key(&floats)
+        }
+        _ => None,
+    }
+}
+
+/// JSON 版的 [`toml_color_key`]。
+fn json_color_key(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(it) => crate::color_hex::from_hex(it).map(|rgb| crate::color_hex::to_hex(&rgb)),
+        serde_json::Value::Array(items) => {
+            let floats: Vec<f64> = items.iter().map(|it| it.as_f64()).collect::<Option<_>>()?;
+            color_key(&floats)
+        }
+        _ => None,
+    }
+}
+
+/// 三个 0~1 的浮点数 → 色号；不是这个形状就返回 `None`。
+fn color_key(floats: &[f64]) -> Option<String> {
+    if floats.len() != 3 || !floats.iter().all(|it| (0. ..=1.).contains(it)) {
+        return None;
+    }
+    Some(crate::color_hex::to_hex(&[floats[0] as f32, floats[1] as f32, floats[2] as f32]))
 }
 
 /// 两个浮点数是否算「同一个值」。
@@ -684,7 +954,7 @@ pub struct AppConfig {
     /// 是否在「渲染」页显示「游玩」按钮（进入游戏内试玩）。默认 `false`。
     pub enable_play_button: bool,
 
-    /// 预览 / 试玩 / 调整偏移的窗口是否全屏。默认 `true`。
+    /// 预览 / 试玩 / 调整偏移的窗口是否全屏。默认 `false`。
     pub preview_fullscreen: bool,
     /// 高性能模式（默认关闭）：只影响渲染进程**怎么跑**，不改画面像素。
     /// 勾选后在提交渲染 / 游玩时套用到那个渲染进程上，做两件事：
@@ -709,13 +979,73 @@ impl Default for AppConfig {
             print_stderr: false,
             print_preview_stats: false,
             show_detailed_log: true,
-            enable_play_button: true,
-            preview_fullscreen: true,
+            enable_play_button: false,
+            preview_fullscreen: false,
             // 默认关闭：默认渲染流程与从前逐字节一致
             // （「高性能模式」只让渲染进程更偏向 GPU，不该在用户没勾的时候改变行为）
             high_performance: false,
         }
     }
+}
+
+/// 主窗口上次的尺寸（逻辑像素）与是否最大化。
+///
+/// 单独存 `config/window.toml`，不放进 `AppConfig`：窗口几何状态不是设置页里的选项，
+/// 前端整份回写 `AppConfig` 时也不会把它覆盖掉。
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(default)]
+pub struct WindowState {
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        // 第一次打开（或记录损坏）用未全屏的小窗口。
+        Self {
+            width: 1280,
+            height: 720,
+            maximized: false,
+        }
+    }
+}
+
+impl WindowState {
+    /// 尺寸夹进能看得到的范围：换过屏、手改过文件时，不至于开出一个看不见的窗口。
+    fn sanitized(self) -> Self {
+        Self {
+            width: self.width.clamp(640, 16384),
+            height: self.height.clamp(360, 16384),
+            maximized: self.maximized,
+        }
+    }
+}
+
+fn window_state_file() -> Result<PathBuf> {
+    Ok(CONFIG_DIR
+        .get()
+        .context("CONFIG_DIR is not initialized")?
+        .join("window.toml"))
+}
+
+/// 读上次的窗口状态；文件不存在、读不了或内容不合法时退回默认小窗口。
+pub fn read_window_state() -> WindowState {
+    let Ok(file) = window_state_file() else {
+        return WindowState::default();
+    };
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return WindowState::default();
+    };
+    toml::from_str::<WindowState>(&text)
+        .map(WindowState::sanitized)
+        .unwrap_or_default()
+}
+
+pub fn save_window_state(state: WindowState) -> Result<()> {
+    let file = window_state_file()?;
+    std::fs::write(file, toml::to_string(&state.sanitized())?)?;
+    Ok(())
 }
 
 pub fn get_config_file() -> Result<PathBuf> {
@@ -821,7 +1151,7 @@ pub fn collect_chart_files(
 
 /// 已经是压缩格式的后缀：再 deflate 一遍体积几乎不变，只是白烧 CPU（几十 MB 的谱面包里
 /// 音频与图片占大头，跳过它们能省下打包时间的大半）。
-fn zip_method_of(path: &Path) -> CompressionMethod {
+pub(crate) fn zip_method_of(path: &Path) -> CompressionMethod {
     let extension = path
         .extension()
         .map(|it| it.to_string_lossy().to_ascii_lowercase())
@@ -1052,6 +1382,35 @@ mod tests {
         assert_eq!(back.mopemope_sp_color_a, RenderConfig::default().mopemope_sp_color_a);
     }
 
+    /// 配置文件里的浮点值最多留三位小数：f32 抬成 f64 的尾巴（`0.17000000178813934`）不该落盘。
+    #[test]
+    fn config_table_rounds_floats() {
+        let changed = RenderConfig {
+            block_area_displace_strength: 0.17,
+            block_area_normal_color: [0.007843137718737125, 0.43921568989753723, 0.8745098114013672],
+            ..RenderConfig::default()
+        };
+        let text = toml::to_string(&config_table(&changed, &RenderConfig::default()).unwrap()).unwrap();
+        assert!(text.contains("blockAreaDisplaceStrength = 0.17"), "{text}");
+        // 颜色不落盘成数组，写的是色号（见 `color_hex`）
+        assert!(text.contains("blockAreaNormalColor = \"#0270DF\""), "{text}");
+        assert!(!text.contains("blockAreaNormalColor = ["), "{text}");
+        // 取整后仍然是同一个颜色、同一个值，读回来不该被当成改动
+        let back: RenderConfig = toml::from_str(&text).unwrap();
+        assert_eq!(super::color8(back.block_area_normal_color[2] as f64), super::color8(0.8745098114013672));
+
+        // JSON 侧（tasks.json）：浮点取整，整数原样
+        let mut value = serde_json::json!({
+            "judgeRangeFadeTime": 0.30000001192092896,
+            "mopemopeSpColorA": [0.4117647111415863, 0.2980392277240753],
+            "chartModCopyTimes": 3,
+        });
+        round_floats_json(&mut value);
+        assert_eq!(value["judgeRangeFadeTime"], serde_json::json!(0.3));
+        assert_eq!(value["mopemopeSpColorA"], serde_json::json!([0.412, 0.298]));
+        assert_eq!(value["chartModCopyTimes"], serde_json::json!(3));
+    }
+
     /// 真正落盘的 presets.toml：只留改过的项，全默认的那份留一个空表，且都能原样读回来。
     #[test]
     fn save_presets_round_trip() {
@@ -1082,5 +1441,67 @@ mod tests {
             back["全默认"].chart_mod_copy_times,
             RenderConfig::default().chart_mod_copy_times
         );
+    }
+
+    /// 摊进编辑窗口：源是目录就整棵复制，重名时另起名字且不动已有的那份。
+    #[test]
+    fn stage_chart_into_copies_dirs() {
+        let base = std::env::temp_dir().join("dpr-stage-dir-test");
+        let _ = std::fs::remove_dir_all(&base);
+        let (from, to) = (base.join("from"), base.join("editor"));
+        std::fs::create_dir_all(from.join("sub")).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("a.txt"), "a").unwrap();
+        std::fs::write(from.join("sub/b.txt"), "b").unwrap();
+
+        let first = stage_chart_into(&from, &to).unwrap();
+        assert_eq!(first, to.join("from"));
+        assert_eq!(std::fs::read_to_string(first.join("sub/b.txt")).unwrap(), "b");
+
+        // 再摊一次：名字带序号，第一份的内容不被覆盖
+        std::fs::write(from.join("a.txt"), "changed").unwrap();
+        let second = stage_chart_into(&from, &to).unwrap();
+        assert_eq!(second, to.join("from (2)"));
+        assert_eq!(std::fs::read_to_string(to.join("from/a.txt")).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(second.join("a.txt")).unwrap(), "changed");
+    }
+
+    /// 摊进编辑窗口：`.pez` 解成去掉扩展名的同名目录，重名另起一个、不覆盖已有的目录。
+    #[test]
+    fn stage_chart_into_unpacks_pez() {
+        let base = std::env::temp_dir().join("dpr-stage-chart-test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let (dir, source) = (base.join("editor"), base.join("Song.artist.0.AT.pez"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 造一个 `.pez`（zip 包）
+        {
+            let file = std::fs::File::create(&source).unwrap();
+            let mut writer = ZipWriter::new(file);
+            let options = FileOptions::<()>::default();
+            for (name, body) in [("chart.json", "{}"), ("illustration.png", "png")] {
+                writer.start_file(name, options).unwrap();
+                writer.write_all(body.as_bytes()).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let first = stage_chart_into(&source, &dir).unwrap();
+        assert_eq!(first, dir.join("Song.artist.0.AT"));
+        assert!(first.is_dir());
+        assert_eq!(
+            std::fs::read_to_string(first.join("chart.json")).unwrap(),
+            "{}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(first.join("illustration.png")).unwrap(),
+            "png"
+        );
+
+        // 再摊一次：另起名字，第一份留着
+        let second = stage_chart_into(&source, &dir).unwrap();
+        assert_eq!(second, dir.join("Song.artist.0.AT (2)"));
+        assert!(first.join("chart.json").is_file());
     }
 }

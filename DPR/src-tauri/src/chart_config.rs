@@ -65,6 +65,7 @@ const ALLOWED: &[(&str, Kind)] = &[
     ("renderBgDim", Kind::Bool),
     ("renderLine", Kind::Bool),
     ("renderLineExtra", Kind::Bool),
+    ("hideNotesOnNegativeLineAlpha", Kind::Bool),
     ("renderNote", Kind::Bool),
     ("renderDoubleHint", Kind::Bool),
     ("renderPendingNote", Kind::Bool),
@@ -75,14 +76,27 @@ const ALLOWED: &[(&str, Kind)] = &[
     ("renderUiScore", Kind::Bool),
     ("renderUiCombo", Kind::Bool),
     ("renderUiBar", Kind::Bool),
+    ("flipChart", Kind::Bool),
+    ("flipUi", Kind::Bool),
+    ("mirrorAngle", Kind::Number),
     // 噪域
     ("renderBlockArea", Kind::Bool),
     ("blockAreaHover", Kind::Bool),
+    ("blockAreaHoverRadius", Kind::Number),
     ("blockAreaReuse", Kind::Bool),
     ("blockAreaForcePosition", Kind::Bool),
     ("blockAreaAlpha", Kind::Number),
     ("blockAreaDensity", Kind::Number),
     ("blockAreaPixelScale", Kind::Number),
+    ("simplifiedBlockArea", Kind::Bool),
+    ("blockAreaNoiseBlotch", Kind::Bool),
+    ("blockAreaSpark", Kind::Bool),
+    ("blockAreaDistort", Kind::Bool),
+    ("blockAreaDisplaceStrength", Kind::Number),
+    ("blockAreaNoiseRadius", Kind::Number),
+    ("blockAreaNoiseSmoothness", Kind::Number),
+    ("blockAreaDisplaceSpeed", Kind::Number),
+    ("blockAreaEdgeNoise", Kind::Number),
     // 谱面修改：DPE 的「生成谱面」把这份配置写进新的 `.pez`，导入时合并回工作配置，
     // 于是修改跟着谱面走，不依赖用户当时的设置。
     ("pureConfigChart", Kind::Bool),
@@ -234,6 +248,9 @@ pub fn write_generated(
             table.insert(key.clone(), value);
         }
     }
+    // 与预设、app 配置同一套浮点口径：`0.1` 不要写成 `0.10000000149011612`
+    let mut table = toml::Value::Table(table);
+    crate::common::round_floats(&mut table);
     writer.start_file(CONFIG_FILE, options)?;
     std::io::Write::write_all(&mut writer, toml::to_string(&table)?.as_bytes())?;
 

@@ -12,7 +12,7 @@ use super::{
 use crate::{
     bin::BinaryReader,
     config::{Config, Mods},
-    core::{BUFFER_SIZE, BadNote, Chart, ChartExtra, DigitStyle, Effect, Point, Resource, UIElement},
+    core::{format_bpm, BUFFER_SIZE, BadNote, Chart, ChartExtra, DigitStyle, Effect, Point, Resource, UIElement},
     ext::{RectExt, SafeTexture, ScaleType, draw_text_aligned, draw_text_aligned_opt_width, ease_in_out_quartic, get_latency, parse_time, push_frame_time, screen_aspect, semi_white, validate_combo},
     fs::FileSystem,
     gyro::GYRO,
@@ -20,7 +20,7 @@ use crate::{
     judge::Judge,
     parse::{RPE_WIDTH, parse_extra, parse_pec, parse_phigros, parse_rpe},
     time::TimeManager,
-    ui::{RectButton, Ui}
+    ui::{RectButton, TextPainter, Ui}
 };
 use anyhow::{bail, Context, Result};
 use concat_string::concat_string;
@@ -30,6 +30,7 @@ use sasa::{AudioClip, Music, MusicParams};
 use serde::{Deserialize, Serialize};
 use std::{
     any::Any,
+    cell::RefCell,
     io::Cursor,
     ops::{DerefMut, Range},
     sync::Arc,
@@ -44,6 +45,8 @@ mod inner;
 use inner::*;
 
 pub const WAIT_TIME: f64 = 0.5;
+/// 按键写到音乐结束之后时，结束时刻在最后一个按键之后再留的余量（秒）。
+pub const NOTE_TAIL_PAD: f64 = 0.5;
 const AFTER_TIME: f64 = 0.7;
 
 // 暂停界面（`overlay_ui` 里 `tm.paused()` 那一段）的版式。
@@ -277,8 +280,8 @@ pub struct GameScene {
 
     pub touch_points: Vec<(f32, f32)>,
 
-    /// 「雪降SP」特殊演出：开始把分数滚回真实值的游戏时间；`None` 表示还没到揭开伪装的 COMBO
-    xuejiang_sp_burst: Option<f64>,
+    /// 「雪降SP」特殊演出：已经跨过揭开伪装的那一刻（只用来给音量条起一次步）
+    xuejiang_sp_revealed: bool,
     /// 「雪降SP」特殊演出：全部可判定音符的判定时刻（升序）。
     /// 伪装阶段的进度条按「已判定的音符数 + 到下一个音符的进度」连续推进，
     /// 倒滚窗口也取这里相邻两个音符的间隔，所以只在开这个模式时才收集。
@@ -303,7 +306,7 @@ macro_rules! reset {
         $tm.reset();
         $self.last_update_time = $tm.now();
         $self.state = State::Starting;
-        $self.xuejiang_sp_burst = None;
+        $self.xuejiang_sp_revealed = false;
         $self.xuejiang_sp_volume = 0.;
         $self.xuejiang_sp_volume_time = 0.;
         $self.pause_rewind = PauseRewind {
@@ -331,6 +334,8 @@ macro_rules! rewind {
         $self.judge.rewind_to(&$self.chart, $time);
         $res.reset();
         $res.disable_hit_fx = true;
+        // 回退到揭开伪装之前，再跨过去时音量条要重新起步
+        $self.xuejiang_sp_revealed = false;
         $self.pause_rewind = PauseRewind {
             time: Some($tm.now()),
             duration: Some(REWIND_MUTE),
@@ -494,6 +499,21 @@ fn dpr_trace(msg: &str) {
 }
 
     pub async fn load_chart(fs: &mut dyn FileSystem, info: &ChartInfo, config: &Config) -> Result<(Chart, ChartFormat)> {
+        Self::load_chart_impl(fs, info, config, true).await
+    }
+
+    /// 只解析谱面、不给判定线建贴图：分数计算 / 转谱这类「只要数据」的地方跑在后台线程上，
+    /// 没有图形上下文，建贴图会 panic。图片判定线的贴图缺失不影响数按键。
+    pub async fn load_chart_no_textures(fs: &mut dyn FileSystem, info: &ChartInfo, config: &Config) -> Result<(Chart, ChartFormat)> {
+        Self::load_chart_impl(fs, info, config, false).await
+    }
+
+    async fn load_chart_impl(
+        fs: &mut dyn FileSystem,
+        info: &ChartInfo,
+        config: &Config,
+        load_textures: bool,
+    ) -> Result<(Chart, ChartFormat)> {
         let extra = if config.render_extra {
             if let Some(extra) = fs.load_file("extra.json").await.ok().map(String::from_utf8).transpose()? {
                 parse_extra(&extra, fs).await.context("Failed to parse extra")?
@@ -534,11 +554,40 @@ fn dpr_trace(msg: &str) {
                 r.read()
             }
         }?;
-        chart.load_textures(fs).await?;
+        if load_textures {
+            chart.load_textures(fs).await?;
+        }
+        // 「分数策略」：包根上的 `strategy.json`（Editor 的分数计算器写进来）。坏文件只警告、
+        // 当成没有策略 —— 一张谱面不该因为附带文件坏了就放不出来。
+        if let Ok(bytes) = fs.load_file(crate::score::STRATEGY_FILE).await {
+            if let Some(strategy) = std::str::from_utf8(&bytes).ok().and_then(crate::score::ScoreStrategy::parse) {
+                chart.score_strategy = Some(strategy);
+            } else {
+                tracing::warn!("[score] strategy.json 解析失败，已忽略");
+            }
+        }
         // 「谱面修改」（纯配置谱面 / 定轨谱面 / 按键替换…）不在这里做：其中「长条延长」要把长按尾端钉在
         // 音乐结束前，得先有 `Resource::track_length`，所以统一放到 `GameScene::new` 里、
         // `Resource` 建好之后调 `Chart::apply_chart_mods`。四种谱面格式在那之前也都汇成同一个 `Chart`。
         Ok((chart, format))
+    }
+
+    /// 这一局的结束时刻（音频时间）：默认是 `Resource::new` 算出来的区间终点，谱面里存在写到
+    /// 音乐结束之后的按键时，放宽到最后一个按键之后 `NOTE_TAIL_PAD` 秒。录制那边算成片长度
+    /// 也走这一条，两边的结束时刻必须一致，否则录像会在结算前收尾。
+    ///
+    /// `last_note_end` 要传换算到音频时间的值（`Chart::last_note_time` 是谱面时间，加 `offset`）。
+    /// 基准是音乐长度而不是区间终点：谱面信息里的预览区间比整首还短时，不该把越界按键藏掉。
+    pub fn track_length_with_note_tail(
+        music_length: f64,
+        play_end_time: Option<f64>,
+        last_note_end: f64,
+    ) -> f64 {
+        if last_note_end > music_length {
+            last_note_end + NOTE_TAIL_PAD
+        } else {
+            play_end_time.unwrap_or(music_length).min(music_length)
+        }
     }
 
     pub async fn new(
@@ -575,6 +624,9 @@ fn dpr_trace(msg: &str) {
         }
 
         let info_offset = info.offset;
+        // 「Message」这类整屏演出不靠谱面自带的 effects，但它同样需要离屏缓冲与
+        // `!no_effect` 那条渲染分支，所以开着它时这一帧不能按「无特效」处理。
+        let screen_effects = config.message_sp_mode;
         let mut res = Resource::new(
             config,
             info,
@@ -582,7 +634,7 @@ fn dpr_trace(msg: &str) {
             player.as_ref().and_then(|it| it.avatar.clone()),
             background,
             illustration,
-            chart.extra.effects.is_empty() && effects.is_empty(),
+            chart.extra.effects.is_empty() && effects.is_empty() && !screen_effects,
         )
         .await
         .context("Failed to load resources")?;
@@ -600,9 +652,26 @@ fn dpr_trace(msg: &str) {
             chart.apply_chart_mods(&chart_mods, res.aspect_ratio, res.track_length);
         }
 
-        let judge = Judge::new(&chart);
+        // 「卡顿变速」：全谱滚动速度的固定节奏，叠在谱面修改之上（它不是谱面修改的一类）。
+        // 同样放在判定表之前，`Judge` 建表时拿到的就是改过的按键。
+        if res.config.stutter_speed {
+            chart.apply_stutter_speed(
+                res.config.stutter_speed_interval as f64,
+                res.config.stutter_speed_freeze as f64,
+                res.track_length,
+            );
+        }
 
         let offset = chart.offset + info_offset + res.config.offset;
+
+        // 按键（长条尾端尤其常见）可以写到音乐结束之后，而 `Resource::new` 的 `track_length` 封顶在
+        // 音乐长度：照它收尾会在按键还没结束时切进结算，预览 / 录制的后半截按键直接看不到。
+        // 出现这种按键时把这一局的结束时刻补到最后一个按键之后 `NOTE_TAIL_PAD` 秒。
+        res.track_length =
+            Self::track_length_with_note_tail(res.music.length() as f64, res.config.play_end_time, chart.last_note_time() + offset);
+
+        let judge = Judge::new(&chart, res.info.berry_hold);
+
         let exercise_range = offset + res.config.play_start_time..res.track_length;
         
         // Prepare extra sfx from chart.hitsounds
@@ -678,7 +747,7 @@ fn dpr_trace(msg: &str) {
 
             touch_points: Vec::new(),
 
-            xuejiang_sp_burst: None,
+            xuejiang_sp_revealed: false,
             xuejiang_sp_note_times,
             xuejiang_sp_volume: 0.,
             xuejiang_sp_volume_time: 0.,
@@ -705,11 +774,6 @@ fn dpr_trace(msg: &str) {
     /// 入场动画与前奏阶段直接跳过：编辑器拖到哪里就该看到哪里，不该先播一遍入场。
     /// 往回拖之后的复位（谱面、判定、粒子）由下一次 `update` 里「时间倒退」那条分支完成。
     pub fn scrub(&mut self, tm: &mut TimeManager, time: f64, playing: bool) -> Result<()> {
-        if !matches!(self.state, State::Playing) {
-            self.state = State::Playing;
-            self.res.alpha = 1.;
-            self.first_in = false;
-        }
         // 先定「走不走」再拨位置：`seek_to` 按当前暂停状态换算基准时刻，顺序反了就差了暂停时长。
         if playing {
             if tm.paused() {
@@ -726,6 +790,25 @@ fn dpr_trace(msg: &str) {
         } else {
             self.music.pause()?;
         }
+        self.prepare_at(tm);
+        // 拖到哪个位置，判定就补到哪个位置：AUTOPLAY 下连击数 / 分数要跟从头播到同一处一致
+        if self.res.config.autoplay() && self.mode != GameMode::View {
+            self.judge.catch_up(&mut self.res, &mut self.chart, time);
+        }
+        Ok(())
+    }
+
+    /// 把场景拉回「正在游玩」并记下回退静音窗口，但不碰时钟与音乐。
+    ///
+    /// 预览暂停时播放头由宿主自己冻着，拖动进度条只能走这里：时钟一停引擎就会把自带的
+    /// 暂停菜单画进预览区。另外 `Ending` 阶段的时间被钉在曲末、不再跟时钟走，所以往回拖
+    /// 之前必须先把状态拉回 `Playing`，否则画面停在结束帧、什么都重画不出来。
+    pub fn prepare_at(&mut self, tm: &TimeManager) {
+        if !matches!(self.state, State::Playing) {
+            self.state = State::Playing;
+            self.res.alpha = 1.;
+            self.first_in = false;
+        }
         self.pause_rewind = PauseRewind {
             time: Some(tm.now()),
             duration: Some(REWIND_MUTE),
@@ -734,7 +817,33 @@ fn dpr_trace(msg: &str) {
         self.res.disable_hit_fx = true;
         // 停顿或大幅跳转期间攒下的帧间隔不能留给特效，否则粒子会瞬移
         self.last_update_time = tm.real_time();
+    }
+
+    /// 编辑器预览宿主用的「只听声音」开关：把 BGM 对齐到 `time`，`playing` 决定之后是否出声。
+    ///
+    /// 不动时钟、不动场景状态。预览暂停时播放头由宿主自己冻住（web 那侧是虚拟时钟），
+    /// 不能顺手 `tm.pause()` —— 那会让引擎把自带的暂停菜单（返回 / 重试 / 倍速）画进预览区。
+    pub fn set_music_playing(&mut self, time: f64, playing: bool) -> Result<()> {
+        self.music.seek_to(time.max(0.) as f32)?;
+        if playing {
+            self.music.play()?;
+        } else {
+            self.music.pause()?;
+        }
         Ok(())
+    }
+
+    /// 编辑器预览宿主用的音量：音乐走混音器的 `set_amplifier`（当场换音量，不重建曲目），
+    /// 音效只改 `config.volume_sfx` —— `Judge::play_sfx` 每次播放都读它，不用再推一遍。
+    ///
+    /// 两个参数都是 0~1，超出按边界夹住。谱面自带的 `volume_music` / `volume_sfx` 只是初值，
+    /// 宿主调过之后以这里为准；倍速换曲目（`reset_music_speed!`）也会沿用新的 `volume_music`。
+    pub fn set_volume(&mut self, music: f32, sfx: f32) {
+        let music = music.clamp(0., 1.);
+        self.res.config.volume_music = music;
+        self.res.config.volume_sfx = sfx.clamp(0., 1.);
+        let amplifier = music * if crate::ext::audio_silent() { 0. } else { 1. };
+        self.music.set_amplifier(amplifier).ok();
     }
 
     /// 编辑器预览宿主用的热重载：原地换成新解析出来的谱面，不重建窗口、不重建场景。
@@ -747,11 +856,18 @@ fn dpr_trace(msg: &str) {
         if self.res.config.fxaa {
             chart.extra.effects.push(Effect::new(0.0..f64::INFINITY, include_str!("fxaa.glsl"), Vec::new(), false).unwrap());
         }
+        let offset = chart.offset + self.info_offset + self.res.config.offset;
+        let music_length = self.res.music.length() as f64;
+        // 谱面修改按「没有越界按键时」的区间终点算：`track_length` 可能已经被上一版谱面放宽过，
+        // 拿它当长条延长的基准会越放越长。放宽本身交给 `track_length_with_note_tail`。
+        let base_track_length = self.res.config.play_end_time.unwrap_or(music_length).min(music_length);
         let chart_mods = crate::core::chart_mod::Mods::from_config(&self.res.config);
         if !chart_mods.is_empty() {
-            chart.apply_chart_mods(&chart_mods, self.res.aspect_ratio, self.res.track_length);
+            chart.apply_chart_mods(&chart_mods, self.res.aspect_ratio, base_track_length);
         }
-        let mut judge = Judge::new(&chart);
+        self.res.track_length =
+            Self::track_length_with_note_tail(music_length, self.res.config.play_end_time, chart.last_note_time() + offset);
+        let mut judge = Judge::new(&chart, self.res.info.berry_hold);
         let now = self.res.time;
         chart.rewind_to(now);
         judge.rewind_to(&chart, now);
@@ -762,7 +878,6 @@ fn dpr_trace(msg: &str) {
             }
         });
         self.res.fonts = std::mem::take(&mut chart.fonts);
-        let offset = chart.offset + self.info_offset + self.res.config.offset;
         self.exercise_range = offset + self.res.config.play_start_time..self.res.track_length;
         self.effects = effects;
         self.chart = chart;
@@ -856,14 +971,22 @@ fn dpr_trace(msg: &str) {
         ((self.res.time / seconds).clamp(0., 1.)) as f32
     }
 
+    /// 「雪降SP」特殊演出：伪装阶段已经过去的音符数（按谱面位置，不看判定）。
+    ///
+    /// 演出跟着谱面走：拖进度条落到曲子中间时，伪装阶段的分数与揭开伪装的时机都跟从头播
+    /// 一模一样。按判定连击数算做不到这点 —— 拖过去之后连击数是从零重新涨起来的。
+    fn xuejiang_sp_notes_passed(&self) -> usize {
+        let time = self.res.time;
+        self.xuejiang_sp_note_times.partition_point(|it| *it <= time)
+    }
+
     /// 「雪降SP」特殊演出：分数倒滚的时长（秒），0 表示直接跳到真实分数。
     ///
     /// 取揭开伪装处相邻两个音符的间隔（即两个 FLICK 到四连 HOLD 之间），
     /// 数字滚完正好接上真实的判定分数。
-    fn xuejiang_sp_roll_window(&self, burst_combo: u32) -> f64 {
-        let index = burst_combo as usize;
-        let prev = index.checked_sub(1).and_then(|it| self.xuejiang_sp_note_times.get(it));
-        let interval = match (prev, self.xuejiang_sp_note_times.get(index)) {
+    fn xuejiang_sp_roll_window(&self, burst_combo: usize) -> f64 {
+        let prev = burst_combo.checked_sub(1).and_then(|it| self.xuejiang_sp_note_times.get(it));
+        let interval = match (prev, self.xuejiang_sp_note_times.get(burst_combo)) {
             (Some(&prev), Some(&next)) => next - prev,
             _ => 1.,
         };
@@ -945,13 +1068,16 @@ fn dpr_trace(msg: &str) {
         }
     }
 
-    /// 「报应SP」特殊演出这一帧要显示什么；没开这个模式就返回 `None`（一切按正常谱面画）。
+    /// 「雪降SP」特殊演出这一帧要显示什么；没开这个模式就返回 `None`（一切按正常谱面画）。
     ///
-    /// 三个阶段：
+    /// 三个阶段（切点看谱面位置，不看判定）：
     /// - 揭开伪装的 COMBO 之前：分数按伪装音符数折算，难度文本伪装成低难度，
     ///   进度条按音乐时间连续走到 1；
     /// - 揭开伪装那一帧起：难度文本换成另一个，并在倒滚窗口内把分数从伪装值滚回真实判定分数；
     /// - 之后：分数用真实判定分数，进度条改按音乐响度伸缩。
+    ///
+    /// 切点用「已经过去的音符数」而不是连击数：拖进度条之后判定是从当前位置重新算的，
+    /// 连击数不等于谱面走到哪儿，演出就会错位（要再攒够 240 个音符才揭开伪装）。
     fn xuejiang_sp_frame(&mut self) -> Option<XuejiangSpFrame> {
         if !self.res.config.xuejiang_sp_mode {
             return None;
@@ -959,10 +1085,10 @@ fn dpr_trace(msg: &str) {
         let face = self.xuejiang_sp_face();
         let total = self.res.info.score_total as f64;
         let fake_notes = self.res.config.xuejiang_sp_fake_notes.max(1.);
-        let burst_combo = self.res.config.xuejiang_sp_burst_combo;
-        let combo = self.judge.combo();
-        if combo < burst_combo {
-            let score = (combo as f64 / fake_notes * total).round() as u32;
+        let burst_combo = self.res.config.xuejiang_sp_burst_combo as usize;
+        let passed = self.xuejiang_sp_notes_passed();
+        if passed < burst_combo {
+            let score = (passed as f64 / fake_notes * total).round() as u32;
             let bar = self.xuejiang_sp_fake_bar();
             return Some(XuejiangSpFrame {
                 fake_diff: true,
@@ -973,18 +1099,20 @@ fn dpr_trace(msg: &str) {
         }
 
         let now = self.res.time;
-        // 揭开伪装的时刻取第一次看到 COMBO 达标的那一帧，倒滚从这一帧开始算
-        let burst = match self.xuejiang_sp_burst {
-            Some(it) => it,
-            None => {
-                self.xuejiang_sp_burst = Some(now);
-                // 音量条从伪装进度的当前位置起步，免得揭开伪装那一帧凭空缩回当前音量
-                let bar = self.xuejiang_sp_fake_bar();
-                self.xuejiang_sp_volume = bar;
-                self.xuejiang_sp_volume_time = now;
-                now
-            }
-        };
+        // 揭开伪装的时刻取第 `burst_combo` 个音符的时刻，而不是「这一帧才看见 COMBO 达标」：
+        // 拖进度条落到倒滚窗口外面时，数字也要已经滚完，不能整段错位。
+        let burst = self
+            .xuejiang_sp_note_times
+            .get(burst_combo.saturating_sub(1))
+            .copied()
+            .unwrap_or(now);
+        if !self.xuejiang_sp_revealed {
+            self.xuejiang_sp_revealed = true;
+            // 音量条从伪装进度的当前位置起步，免得揭开伪装那一帧凭空缩回当前音量
+            let bar = self.xuejiang_sp_fake_bar();
+            self.xuejiang_sp_volume = bar;
+            self.xuejiang_sp_volume_time = now;
+        }
         let window = self.xuejiang_sp_roll_window(burst_combo);
         let real = self.judge.score() / 1_000_000. * total;
         let score = if window > 0. && now < burst + window {
@@ -1020,6 +1148,156 @@ fn dpr_trace(msg: &str) {
         (screen_width() / screen_height()) / self.res.aspect_ratio
     }
 
+    /// 用 Milthm 字体画一行字；`size` 与坐标都是引擎的 UI 单位。
+    ///
+    /// `font` 是 `Resource` 里的可选画笔（开关关闭或字体缺失时是 `None`），此时退回默认字体。
+    fn milthm_text(
+        ui: &mut Ui,
+        font: &RefCell<Option<TextPainter>>,
+        text: &str,
+        x: f32,
+        y: f32,
+        anchor: (f32, f32),
+        size: f32,
+        color: Color,
+        max_width: Option<f32>,
+    ) -> Rect {
+        let mut font = font.borrow_mut();
+        let mut draw = ui.text(text).pos(x, y).anchor(anchor.0, anchor.1).size(size).color(color);
+        if let Some(max_width) = max_width {
+            draw = draw.max_width(max_width);
+        }
+        draw.draw_with_font(font.as_mut())
+    }
+
+    /// 「Milthm 界面」的游玩 HUD。
+    ///
+    /// 坐标按 Milthm 1920×1080 的界面清单换算：1 单位 = 540 设计像素，y=-1 是屏幕上沿
+    /// （与默认界面同一套 UI 相机），`fade` 与默认界面一致，开场/结束整体上下滑动。字号按
+    /// `0.04 * size * 画面高` 换算，1080p 下 1 个 size 单位 = 43.2 像素。
+    fn draw_milthm_ui(
+        ui: &mut Ui,
+        chart: &Chart,
+        judge: &Judge,
+        res: &Resource,
+        p: f32,
+        alpha: f32,
+        progress: f32,
+    ) {
+        let aspect = res.aspect_ratio;
+        let fade = (1. - p) * 0.4;
+        let px = |v: f32| v / 540.;
+        let x_left = |v: f32| -aspect + px(v);
+        let x_right = |v: f32| aspect - px(1920. - v);
+        let y_top = |v: f32| -1. + px(v) - fade;
+        let font = |v: f32| v / 43.2;
+
+        // 顶部细条：Milthm 的 Pro 是一张横向渐隐的白色贴图，这里按谱面进度截宽。
+        // 进度条关闭时整条不画，与默认界面的开关语义一致。
+        if res.config.render_ui_bar && progress > 0. {
+            if let Some(pro) = res.milthm_pro.as_ref() {
+                let y = y_top(-7.5);
+                let rect = Rect::new(-aspect, y, 2. * aspect * progress, px(15.));
+                chart.with_element(ui, res, UIElement::Bar, Some((-aspect, y)), Some((-aspect, y)), |ui, color| {
+                    ui.fill_rect(rect, (**pro, rect, ScaleType::Fit, Color { a: color.a * alpha * 0.6, ..color }));
+                });
+            }
+        }
+
+        // 暂停键：Milthm 是白色圆底加两条镂空竖杠。
+        if res.config.render_ui_pause {
+            if let Some(pause) = res.milthm_pause.as_ref() {
+                let cx = x_left(95.);
+                let cy = y_top(94.);
+                let s = px(76.8);
+                let rect = Rect::new(cx - s / 2., cy - s / 2., s, s);
+                chart.with_element(ui, res, UIElement::Pause, Some((cx, cy)), Some((cx, cy)), |ui, color| {
+                    ui.fill_rect(rect, (**pause, rect, ScaleType::Fit, Color { a: color.a * alpha, ..color }));
+                });
+            }
+        }
+
+        // 曲名与难度：左上角两行，都带一层柔边投影（不是描边）。
+        if res.config.render_ui_name {
+            let x = x_left(190.7);
+            let y = y_top(73.);
+            let width = px(536.9);
+            chart.with_element(ui, res, UIElement::Name, Some((x, y)), Some((x, y)), |ui, color| {
+                let c = Color { a: color.a * alpha, ..color };
+                let shadow = Color::new(0., 0., 0., c.a * 0.5);
+                Self::milthm_text(ui, &res.milthm_font, &res.info.name, x + 0.002, y + 0.002, (0., 0.5), font(38.4), shadow, Some(width));
+                Self::milthm_text(ui, &res.milthm_font, &res.info.name, x, y, (0., 0.5), font(38.4), c, Some(width));
+            });
+        }
+        if res.config.render_ui_difficulty {
+            // 与默认界面一致：判定线绑了 Level 就显示含难度名的完整文本，否则显示缩写。
+            let level = chart.has_element(UIElement::Level);
+            let text = if level || res.config.render_ui_level { &res.info.difficulty } else { &res.info.diff };
+            let x = x_left(190.7);
+            let y = y_top(118.);
+            let width = px(536.5);
+            let element = if level { UIElement::Level } else { UIElement::Dif };
+            chart.with_element(ui, res, element, Some((x, y)), Some((x, y)), |ui, color| {
+                let c = Color { a: color.a * alpha * 0.639, ..color };
+                let shadow = Color::new(0., 0., 0., c.a * 0.5);
+                Self::milthm_text(ui, &res.milthm_font, text, x + 0.002, y + 0.002, (0., 0.5), font(28.8), shadow, Some(width));
+                Self::milthm_text(ui, &res.milthm_font, text, x, y, (0., 0.5), font(28.8), c, Some(width));
+            });
+        }
+
+        // 连击与上方标题：全 Perfect 时显示 ALL PERFECT，只是没有 Bad/Miss 时显示 FULL COMBO。
+        if res.config.render_ui_combo {
+            let counts = judge.counts();
+            let title = if counts[1] == 0 && counts[2] == 0 {
+                "ALL PERFECT"
+            } else if counts[2] == 0 {
+                "FULL COMBO"
+            } else {
+                ""
+            };
+            let combo = match judge.combo() {
+                0 => "0".to_string(),
+                n if res.config.roman => Self::int_to_roman(n),
+                n if res.config.chinese => Self::int_to_chinese(n),
+                n => n.to_string(),
+            };
+            let cx = x_left(960.);
+            let cy = y_top(128.);
+            let tx = x_left(960.);
+            let ty = y_top(69.);
+            chart.with_element(ui, res, UIElement::ComboNumber, Some((cx, cy)), Some((cx, cy)), |ui, color| {
+                let c = Color { a: color.a * alpha, ..color };
+                if !combo.is_empty() {
+                    Self::milthm_text(ui, &res.milthm_font, &combo, cx, cy, (0.5, 0.5), font(51.2), c, Some(px(240.)));
+                }
+                if !title.is_empty() {
+                    Self::milthm_text(ui, &res.milthm_font, title, tx, ty, (0.5, 0.5), font(38.4), c, Some(px(400.)));
+                }
+            });
+        }
+
+        // 分数与准确率：右上角右对齐。罗马/中文数字开关沿用，其余直接显示数值，不补前导零。
+        if res.config.render_ui_score {
+            let value = (judge.score() / 1_000_000. * res.info.score_total as f64).round() as u32;
+            let score = if res.config.roman {
+                Self::int_to_roman(value)
+            } else if res.config.chinese {
+                Self::int_to_chinese(value)
+            } else {
+                value.to_string()
+            };
+            let sx = x_right(1867.9);
+            let sy = y_top(41.9);
+            let ax = x_right(1867.9);
+            let ay = y_top(107.1);
+            chart.with_element(ui, res, UIElement::Score, Some((sx, sy)), Some((sx, sy)), |ui, color| {
+                Self::milthm_text(ui, &res.milthm_font, &score, sx, sy, (1., 0.), font(51.2), Color { a: color.a * alpha, ..color }, Some(px(335.8)));
+                let acc = format!("{:.2}%", judge.real_time_accuracy() * 100.);
+                Self::milthm_text(ui, &res.milthm_font, &acc, ax, ay, (1., 0.), font(38.4), Color { a: color.a * alpha * 0.639, ..color }, Some(px(336.)));
+            });
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, tm: &mut TimeManager) -> Result<()> {
         let time = tm.now();
         let p = match self.state {
@@ -1051,18 +1329,25 @@ fn dpr_trace(msg: &str) {
         let margin = 0.0425 * scale_ratio;
         let pause_w = 0.011 * scale_ratio;
         let pause_h = pause_w * 3.5;
-        // 常驻的暂停小按钮：保持 Phira 原来的位置（左上角、分数下面）。
+        // 常驻的暂停小按钮：默认界面保持 Phira 原来的位置（左上角、分数下面），
+        // Milthm 界面按它的界面清单放在 (95,94)（设计像素）。
         // 这个不能动：右下角那套是「暂停界面」的菜单按钮，和它无关。
-        let pause_center = Point::new(-aspect_ratio + 0.0525 * scale_ratio, top + eps * 3.6454 - (1. - p) * 0.4 + pause_h / 2.);
+        let pause_center = if res.config.render_ui_milthm {
+            Point::new(-aspect_ratio + 95. / 540., -1. + 94. / 540. - (1. - p) * 0.4)
+        } else {
+            Point::new(-aspect_ratio + 0.0525 * scale_ratio, top + eps * 3.6454 - (1. - p) * 0.4 + pause_h / 2.)
+        };
+        // 点击判定范围：Milthm 的按钮画得更大（76.8 设计像素），半径跟着放大
+        let pause_radius = if res.config.render_ui_milthm { 40. / 540. } else { 0.05 };
         if res.config.interactive
             && !tm.paused()
             && self.pause_rewind.time.is_none()
             && matches!(self.state, State::Playing)
-            && Judge::get_touches(res.config.chart_ratio, res.config.low_resolution_mode).iter().any(|touch| {
+            && Judge::get_touches(res.config.chart_ratio, res.config.render_scale_factor()).iter().any(|touch| {
                 touch.phase == TouchPhase::Started && {
                     let p = touch.position;
                     let p = Point::new(p.x * screen_aspect, p.y * screen_aspect);
-                    (pause_center - p).norm() < 0.05
+                    (pause_center - p).norm() < pause_radius
                 }
             })
         {
@@ -1079,6 +1364,15 @@ fn dpr_trace(msg: &str) {
         }
         if tm.now() as f32 - self.pause_first_time <= PAUSE_CLICK_INTERVAL {
             ui.fill_circle(pause_center.x, pause_center.y, 0.05 * scale_ratio, Color::new(1., 1., 1., 0.5));
+        }
+
+        // 「Milthm 界面」整套重画：只换游玩 HUD，不碰判定线、按键皮肤与结算。
+        if res.config.render_ui_milthm {
+            let offset = self.chart.offset + self.info_offset + res.config.offset;
+            let range = self.exercise_range.start..self.exercise_range.end;
+            let progress = ((res.time - range.start + offset) / (range.end - range.start)).clamp(0., 1.) as f32;
+            Self::draw_milthm_ui(ui, &self.chart, &self.judge, res, p, c.a, progress);
+            return Ok(());
         }
 
         let score_value = match xuejiang_sp.and_then(|it| it.score) {
@@ -1288,17 +1582,24 @@ fn dpr_trace(msg: &str) {
         }
         // 「雪降SP」特殊演出自己会提供难度文本，所以模式下即使关掉了难度显示也照画
         if res.config.render_ui_difficulty || xuejiang_sp.is_some() {
+            // rpe-next 把这一格叫 `level`、画的是完整难度文本（"IN Lv.16"）；官方叫 `dif`，
+            // 文本由 `render_ui_level` 决定用完整版还是只留难度名。两者占同一格，绑了哪个画哪个。
+            let level_bound = self.chart.has_element(UIElement::Level);
+            let element = if level_bound { UIElement::Level } else { UIElement::Dif };
             let diff_text = match xuejiang_sp {
                 Some(it) => match it.fake_diff {
                     true => res.config.xuejiang_sp_diff_fake.as_str(),
                     false => res.config.xuejiang_sp_diff_real.as_str(),
                 },
-                None => match res.config.render_ui_level {
-                    true => res.info.difficulty.as_str(),
-                    false => res.info.diff.as_str(),
-                },
+                None => {
+                    if level_bound || res.config.render_ui_level {
+                        res.info.difficulty.as_str()
+                    } else {
+                        res.info.diff.as_str()
+                    }
+                }
             };
-            self.chart.with_element(ui, res, UIElement::Dif, Some((-lf, bt)), Some((-lf, bt)), |ui, color| {
+            self.chart.with_element(ui, res, element, Some((-lf, bt)), Some((-lf, bt)), |ui, color| {
                 match &baoying {
                     // 「报应SP」：难度换成「SP  LV.?」的手绘贴图，从右往左排
                     Some(style) => {
@@ -1355,6 +1656,81 @@ fn dpr_trace(msg: &str) {
             });
         }
         Ok(())
+    }
+
+    fn render_debug_ui(&self, ui: &mut Ui) {
+        let res = &self.res;
+        let aspect_ratio = res.aspect_ratio;
+        if res.config.chart_debug_ui {
+            // 「界面调试」的浮层：按键数量与实时 BPM 各占一行，整块按锚点居中。
+            let mut lines: Vec<String> = Vec::new();
+
+            // 按键数量：已判定过的 / 参与判定的总数，四种键型的分类计数按开关拼在后面的括号里
+            // （顺序 TAP / HOLD / FLICK / DRAG）。已判定数取四种判定之和 —— 长条按下那一刻
+            // 记一次 Perfect/Good/Bad/Miss，松开不再另计。
+            let switches = [
+                (res.config.chart_debug_ui_tap, "TAP", 0),
+                (res.config.chart_debug_ui_hold, "HOLD", 1),
+                (res.config.chart_debug_ui_flick, "FLICK", 2),
+                (res.config.chart_debug_ui_drag, "DRAG", 3),
+            ];
+            if res.config.chart_debug_ui_note_count || switches.iter().any(|(on, ..)| *on) {
+                let mut text = String::new();
+                if res.config.chart_debug_ui_note_count {
+                    let judged = self.judge.counts().iter().sum::<u32>();
+                    let total = self.judge.num_of_notes();
+                    text.push_str(&format!("Note: {judged} / {total}"));
+                }
+                if switches.iter().any(|(on, ..)| *on) {
+                    let judged_by_kind = self.judge.counts_by_kind(&self.chart);
+                    let total_by_kind = self.judge.num_of_notes_by_kind(&self.chart);
+                    let kinds: Vec<String> = switches
+                        .iter()
+                        .filter(|(on, ..)| *on)
+                        .map(|(_, name, index)| format!("{name}: {} / {}", judged_by_kind[*index], total_by_kind[*index]))
+                        .collect();
+                    if text.is_empty() {
+                        text = kinds.join(", ");
+                    } else {
+                        text.push('（');
+                        text.push_str(&kinds.join(", "));
+                        text.push('）');
+                    }
+                }
+                lines.push(text);
+            }
+
+            // 实时 BPM：取最近一次判定到的按键所在判定线的 BPM（官方 PGR 格式的 BPM 表按判定线
+            // 下标存放，`bpm_at` 会自己分流；RPE 等全局表则按按键时刻查），括号里是整张谱面的
+            // BPM 范围，只有一个 BPM 时不写括号。
+            if res.config.chart_debug_ui_bpm {
+                if let Some((line_id, note_id)) = self.judge.last_judged() {
+                    if let Some(note) = self.chart.lines.get(line_id).and_then(|it| it.notes.get(note_id)) {
+                        let bpm = self.chart.bpm_list.borrow_mut().bpm_at(note.time, line_id);
+                        let range = self.chart.bpm_list.borrow().bpm_range();
+                        lines.push(match range {
+                            Some((lo, hi)) if hi - lo > 1e-6 => format!("BPM: {} ({}~{})", format_bpm(bpm), format_bpm(lo), format_bpm(hi)),
+                            _ => format!("BPM: {}", format_bpm(bpm)),
+                        });
+                    }
+                }
+            }
+
+            if !lines.is_empty() {
+                // 逐行画、每行各自按锚点居中 —— `centered_multiline` 在没有 max_width 时按无限宽排版，
+                // 行会挤到左边缘去，不能用来做「整块居中」。
+                let size = res.config.chart_debug_ui_size.max(0.);
+                let color = Color::new(1., 1., 1., res.config.chart_debug_ui_alpha.clamp(0., 1.) * res.alpha);
+                let x = aspect_ratio * res.config.chart_debug_ui_anchor_x;
+                let y = -res.config.chart_debug_ui_anchor_y;
+                let line_height = ui.text("Ag").size(size).measure().h * 1.05;
+                let count = lines.len() as f32;
+                for (i, line) in lines.iter().enumerate() {
+                    let offset = (i as f32 - (count - 1.) / 2.) * line_height;
+                    ui.text(line.as_str()).pos(x, y + offset).anchor(0.5, 0.5).size(size).color(color).draw();
+                }
+            }
+        }
     }
 
     fn overlay_ui(&mut self, ui: &mut Ui, tm: &mut TimeManager) -> Result<()> {
@@ -1417,7 +1793,7 @@ fn dpr_trace(msg: &str) {
                     (Point::new(ix1 + UI_ICON_W_RETRY / 2., UI_ROW_Y), 0),
                     (Point::new(ix2 + UI_ICON_W_RESUME / 2., UI_ROW_Y), 1),
                 ];
-                for touch in Judge::get_touches(1.0, res.config.low_resolution_mode) {
+                for touch in Judge::get_touches(1.0, res.config.render_scale_factor()) {
                     if touch.phase != TouchPhase::Started {
                         continue;
                     }
@@ -1531,7 +1907,7 @@ fn dpr_trace(msg: &str) {
                             UI_SPEED_TRACK_W + UI_SPEED_KNOB_R * 2.,
                             UI_SPEED_KNOB_R * 2.,
                         ));
-                        self.exercise_press = Judge::get_touches(1.0, self.res.config.low_resolution_mode)
+                        self.exercise_press = Judge::get_touches(1.0, self.res.config.render_scale_factor())
                             .iter()
                             .find(|it| it.phase == TouchPhase::Started && r.contains(it.position))
                             .map(|it| (2, it.id));
@@ -1564,7 +1940,7 @@ fn dpr_trace(msg: &str) {
                 );
                 if self.exercise_press.is_none() {
                     let r = ui.rect_to_global(Rect::new(st - grab, -eh, grab * 2., eh * 2.));
-                    self.exercise_press = Judge::get_touches(1.0, self.res.config.low_resolution_mode)
+                    self.exercise_press = Judge::get_touches(1.0, self.res.config.render_scale_factor())
                         .iter()
                         .find(|it| it.phase == TouchPhase::Started && r.contains(it.position))
                         .map(|it| (-1, it.id));
@@ -1580,7 +1956,7 @@ fn dpr_trace(msg: &str) {
                 );
                 if self.exercise_press.is_none() {
                     let r = ui.rect_to_global(Rect::new(en - grab, -eh, grab * 2., eh * 2.));
-                    self.exercise_press = Judge::get_touches(1.0, self.res.config.low_resolution_mode)
+                    self.exercise_press = Judge::get_touches(1.0, self.res.config.render_scale_factor())
                         .iter()
                         .find(|it| it.phase == TouchPhase::Started && r.contains(it.position))
                         .map(|it| (1, it.id));
@@ -1589,7 +1965,7 @@ fn dpr_trace(msg: &str) {
                 ui.fill_rect(Rect::new(cur - 0.004, -eh, 0.008, eh * 2.), Color::new(1., 1., 1., 1.));
                 if self.exercise_press.is_none() {
                     let r = ui.rect_to_global(Rect::new(cur - grab, -eh, grab * 2., eh * 2.));
-                    self.exercise_press = Judge::get_touches(1.0, self.res.config.low_resolution_mode)
+                    self.exercise_press = Judge::get_touches(1.0, self.res.config.render_scale_factor())
                         .iter()
                         .find(|it| it.phase == TouchPhase::Started && r.contains(it.position))
                         .map(|it| (0, it.id));
@@ -1597,7 +1973,7 @@ fn dpr_trace(msg: &str) {
                 // 整条进度条都能按：点哪跳哪（两端手柄已经先一步拦走拖范围的手势）。
                 if self.exercise_press.is_none() {
                     let r = ui.rect_to_global(Rect::new(-hw, -eh, hw * 2., eh * 2.));
-                    self.exercise_press = Judge::get_touches(1.0, self.res.config.low_resolution_mode)
+                    self.exercise_press = Judge::get_touches(1.0, self.res.config.render_scale_factor())
                         .iter()
                         .find(|it| it.phase == TouchPhase::Started && r.contains(it.position))
                         .map(|it| (0, it.id));
@@ -1606,7 +1982,7 @@ fn dpr_trace(msg: &str) {
                     self.exercise_press = None;
                 }
                 if let Some((ctrl, id)) = &self.exercise_press {
-                    if let Some(touch) = Judge::get_touches(1.0, self.res.config.low_resolution_mode).iter().rfind(|it| it.id == *id) {
+                    if let Some(touch) = Judge::get_touches(1.0, self.res.config.render_scale_factor()).iter().rfind(|it| it.id == *id) {
                         // ⚠️ 进度条整体被 `ui.dx(UI_PANEL_CX)` 平移过，而 `touch.position` 是屏幕坐标
                         // （`overlay_ui` 空间），这里必须先减掉平移量，否则算出来的时间会直接顶到值域
                         // 两端，看起来就像「进度条拉不动」。
@@ -1861,7 +2237,13 @@ impl Scene for GameScene {
         let time = tm.now();
         self.res.audio.recover_if_needed()?;
         if matches!(self.state, State::Playing) && time < self.res.track_length {
-            tm.update(self.music.position() as f64);
+            // 音乐播完后 `position` 会停在结尾：结束时刻被补到音乐之后的谱面，正是靠时间继续
+            // 往前走才播得完最后那几个按键；这时若还按停住的位置纠偏，时间会被反复拽回音乐结尾，
+            // 结算永远触发不了。只在音乐真正还在播时纠偏。
+            let music_position = self.music.position() as f64;
+            if music_position + 1e-3 < self.res.music.length() as f64 {
+                tm.update(music_position);
+            }
         }
         if self.mode == GameMode::Exercise && tm.now() > self.exercise_range.end as f64 && self.exercise_range.end < self.res.track_length - 0.1 && !tm.paused() {
             let state = self.state.clone();
@@ -2002,6 +2384,10 @@ impl Scene for GameScene {
         // 键盘的 `←` 不走这里（它在后面直接改 `res.time`），单独调 `rewind!`。
         if time + 1e-3 < previous_time {
             rewind!(self, self.res, tm, time);
+            // AUTOPLAY 下回退也要把判定补回来：否则回退点之后的连击数要从零重新涨
+            if self.res.config.autoplay() && self.mode != GameMode::View {
+                self.judge.catch_up(&mut self.res, &mut self.chart, time);
+            }
         }
         if !tm.paused() && (self.res.config.autoplay() || self.pause_rewind.time.is_none()) && self.mode != GameMode::View {
             self.gl.quad_gl.viewport(self.res.camera.viewport);
@@ -2155,6 +2541,9 @@ impl Scene for GameScene {
 
     fn render(&mut self, tm: &mut TimeManager, ui: &mut Ui) -> Result<()> {
         let res = &mut self.res;
+        // 「颠倒界面」的界面开关整帧不变，先存一份：后面几段会轮流借用 `self.res`，
+        // 直接在 UI 那两处读 `res.config` 会把这次可变借用拖到帧尾。
+        let flip_ui = res.config.flip_ui;
 
         let time = tm.now();
         let p = match self.state {
@@ -2177,6 +2566,11 @@ impl Scene for GameScene {
             res.config.chart_ratio
         };
 
+        let has_noise_skin = self.chart.has_noise_skin() && res.config.render_block_area;
+        if res.has_noise_skin != has_noise_skin {
+            res.has_noise_skin = has_noise_skin;
+            res.last_vp = (0, 0, 0, 0);
+        }
         if res.update_size(ui.viewport) || self.mode == GameMode::View {
             set_camera(&res.camera);
         }
@@ -2188,10 +2582,14 @@ impl Scene for GameScene {
         let msaa = res.config.sample_count > 1 && !trail;
 
         // camera setup
-        let ui_viewport = if res.config.low_resolution_mode {
-            (ui.viewport.0 / 2, ui.viewport.1 / 2, ui.viewport.2 / 2, ui.viewport.3 / 2)
-        } else {
-            ui.viewport
+        let ui_viewport = {
+            let render_scale = res.config.render_scale_factor();
+            if render_scale < 1. {
+                let scale = |v: i32| (v as f32 * render_scale).round() as i32;
+                (scale(ui.viewport.0), scale(ui.viewport.1), scale(ui.viewport.2), scale(ui.viewport.3))
+            } else {
+                ui.viewport
+            }
         };
         let vp = res.camera.viewport.unwrap_or(ui_viewport);
         // 拖影：准备一张离屏累积缓冲（按窗口那一块建，与 `chart_target` 同尺寸）。
@@ -2284,7 +2682,7 @@ impl Scene for GameScene {
         if let Some(c) = res.config.solid_bg {
             let top = 1. / screen_aspect();
             draw_rectangle(-1., -top, 2., top * 2., Color::new(c[0], c[1], c[2], res.alpha));
-        } else if res.config.render_bg {
+        } else if res.config.render_bg && !crate::core::message_sp::background_hidden(res) {
             draw_background(*res.background, res.config.render_bg_dim);
         }
 
@@ -2306,6 +2704,20 @@ impl Scene for GameScene {
 
         let chart_zoom = if res.config.chart_ratio < 1. { vec2(asp2_chart / asp2_window * ratio, -asp2_chart * ratio) } else { vec2(1. * ratio, -asp2_chart * ratio) };
         let chart_viewport = if res.config.chart_ratio < 1. { viewport_window } else { viewport_chart };
+        let effect_chart_rect = {
+            let (x, y, w, h) = if res.config.chart_ratio < 1. {
+                (0, 0, ui_viewport.2, ui_viewport.3)
+            } else {
+                viewport_chart.unwrap_or(ui_viewport)
+            };
+            let half_w = w as f32 * chart_zoom.x.abs().min(1.) * 0.5;
+            let half_h = h as f32 * (chart_zoom.y.abs() / res.aspect_ratio).min(1.) * 0.5;
+            let center_x = x as f32 + w as f32 * 0.5;
+            let center_y = y as f32 + h as f32 * 0.5;
+            let left = (center_x - half_w).round() as i32;
+            let bottom = (center_y - half_h).round() as i32;
+            (left, bottom, (center_x + half_w).round() as i32 - left, (center_y + half_h).round() as i32 - bottom)
+        };
         // 噪域图层用的是它自己那台相机的投影矩阵反解（见 `shader.rs::draw_layer_at`），
         // 于是谱面按 `chartRatio` 放大/缩小时噪域纹丝不动。这里把谱面相机相对噪域相机的
         // 缩放比（`ratio` × 两侧视口尺寸比）记下来，噪域图层再乘回去就跟谱面同步了。
@@ -2333,7 +2745,7 @@ impl Scene for GameScene {
         } else {
             0.
         };
-        set_camera( &Camera2D {
+        let chart_camera = Camera2D {
             zoom: chart_zoom,
             viewport: chart_viewport.map(|(x, y, w, h)| {
                 if res.info.fold_animation && matches!(self.state, State::Starting) {
@@ -2353,16 +2765,16 @@ impl Scene for GameScene {
             }),
             rotation: angle.to_degrees(),
             ..Default::default()
-        });
+        };
+        set_camera(&chart_camera);
         self.gl.quad_gl.render_pass(chart_onto.map(|it| it.render_pass));
+        res.line_debug_labels.clear();
         self.chart.render(ui, res);
 
-        self.gl.quad_gl.render_pass(
-            res.chart_target
-                .as_ref()
-                .map(|it| it.output().render_pass)
-                .or_else(|| res.camera.render_pass()),
-        );
+        // 打击特效（`emitter`）与坏键标记跟谱面同一层：拖影下必须画进累积缓冲。
+        // 若这里回落到默认 framebuffer（拖影没有 `chart_target`，旧写法就会回落到屏幕），
+        // 它们画在屏幕上、随后被整块拷屏的累积画面盖掉 —— 拖影下看不到打击特效就是这个原因。
+        self.gl.quad_gl.render_pass(res.chart_onto().map(|it| it.render_pass));
 
         self.bad_notes.retain(|dummy| dummy.render(res));
         let t = tm.real_time();
@@ -2377,8 +2789,11 @@ impl Scene for GameScene {
                 ..Default::default()
             });
             for effect in &self.chart.extra.effects {
-                effect.render(res);
+                effect.render(res, effect_chart_rect);
             }
+            // 「Message SP」：整套演出盖在谱面自带 effects 之后、界面之前 ——
+            // 它压的是背景与谱面（判定线、音符、粒子），界面不该跟着一起反相或白掉。
+            crate::core::message_sp::render(res);
         }
         
         {
@@ -2388,7 +2803,12 @@ impl Scene for GameScene {
                 render_target: self.res.chart_onto(),
                 ..Default::default()
             });
+            // 「颠倒界面」：屏幕上的界面整体转 180° —— 每个元素绕自身包围盒中心转，
+            // 位置照旧（分数仍在右上角，只是倒过来）。画完立刻关掉，判定线文字、
+            // 待判染色那些走 `Chart` 模型的绘制只跟谱面镜像走。
+            ui.flip_ui = flip_ui;
             self.ui(ui, tm)?;
+            ui.flip_ui = false;
         }
 
         // 方块图层：放在最高层 —— 压在分数 / 连击 / 暂停键（`renderUiPause` 等）以及
@@ -2422,9 +2842,10 @@ impl Scene for GameScene {
                 self.chart.render_block_area(&mut self.res);
                 // 「屏幕进水」：同一台相机、同一层（在噪域之上）再盖一层水贴图。
                 crate::core::water::draw_water(&mut self.res);
+                // 「谱面进岩浆」：再盖一层岩浆块（叠在水面之上）。
+                crate::core::lava::draw_lava(&mut self.res);
             }
         }
-
 
         if !self.res.no_effect && !self.effects.is_empty() {
             set_camera(&Camera2D {
@@ -2432,7 +2853,7 @@ impl Scene for GameScene {
                 ..Default::default()
             });
             for effect in &self.effects {
-                effect.render(&mut self.res);
+                effect.render(&mut self.res, effect_chart_rect);
             }
         }
 
@@ -2449,7 +2870,7 @@ impl Scene for GameScene {
                 self.tweak_offset(ui, Self::interactive(&self.res, &self.state), tm);
             }
             if self.res.config.touch_debug {
-                for touch in Judge::get_touches(1.0, self.res.config.low_resolution_mode) {
+                for touch in Judge::get_touches(1.0, self.res.config.render_scale_factor()) {
                     ui.fill_circle(touch.position.x, touch.position.y, 0.04, Color { a: 0.4, ..RED });
                 }
             }
@@ -2462,7 +2883,10 @@ impl Scene for GameScene {
                 render_target: self.res.chart_onto(),
                 ..Default::default()
             });
+            // 「颠倒界面」：暂停菜单等覆盖层同属屏幕界面，一起转（见上面 HUD 那处）。
+            ui.flip_ui = flip_ui;
             self.overlay_ui(ui, tm)?;
+            ui.flip_ui = false;
         }
 
         // 「待判按键」染色：噪域之后单独走一小趟，相机与**谱面那一趟**完全一致
@@ -2479,6 +2903,29 @@ impl Scene for GameScene {
             self.chart.render_pending_tint(ui, &mut self.res);
         }
 
+        // 「噪域画在着色器上层」：方块/描边是加算混合的，被全局双色着色器压过一遍之后
+        // 就只剩浅灰，看不出噪域在动哪儿。开关打开时在着色器**之后**再把噪域图层铺一遍 ——
+        // 这一层不覆写任何材质参数，纯粹是同一份噪域再画一次，叠在着色器成品之上。
+        if self.res.config.block_area_reveal && !trail {
+            set_camera(&Camera2D {
+                zoom: vec2(1., self.res.aspect_ratio),
+                render_target: self.res.chart_onto(),
+                ..Default::default()
+            });
+            self.gl.quad_gl.viewport(None);
+            self.chart.render_noise_reveal(&self.res);
+        } else if !self.res.no_effect && self.effects.iter().any(|effect| effect.is_active())
+            && self.res.config.render_block_area && self.res.config.block_area_draw_on_top
+        {
+            set_camera(&Camera2D {
+                zoom: vec2(1., self.res.aspect_ratio),
+                render_target: self.res.chart_onto(),
+                ..Default::default()
+            });
+            self.gl.quad_gl.viewport(None);
+            self.chart.render_block_area(&mut self.res);
+        }
+
         // 「QZKAGO」：整屏异象闪现。素材是游戏自己的整屏截图，因此画在整帧的最后，
         // 连判定线、按键与界面一起盖住（相机会话与最后拷屏那一趟一致）。
         {
@@ -2491,8 +2938,38 @@ impl Scene for GameScene {
             crate::core::qzkago_sp::render(&mut self.res);
         }
 
+        if !self.res.line_debug_labels.is_empty() {
+            set_camera(&Camera2D { render_target: self.res.chart_onto(), ..chart_camera });
+            for label in self.res.line_debug_labels.drain(..) {
+                self.gl.quad_gl.push_model_matrix(crate::ext::nalgebra_to_glm(&label.model));
+                ui.text(label.text)
+                    .pos(0., -label.size * 0.1)
+                    .anchor(0.5, 1.)
+                    .size(label.size)
+                    .color(label.color)
+                    .draw();
+                self.gl.quad_gl.pop_model_matrix();
+            }
+        }
+
+        if self.res.config.chart_debug_ui {
+            set_camera(&Camera2D {
+                zoom: if self.res.config.chart_ratio < 1. {
+                    vec2(asp2_ui_window * ratio, -ratio)
+                } else {
+                    vec2(asp2_ui * ratio, -ratio)
+                },
+                viewport: chart_viewport,
+                render_target: self.res.chart_onto(),
+                ..Default::default()
+            });
+            ui.flip_ui = flip_ui;
+            self.render_debug_ui(ui);
+            ui.flip_ui = false;
+        }
+
         // 拖影的噪域与屏幕进水补画在拷屏之后（累积缓冲不能被它们污染），画完即弃。
-                let noise_on_screen = trail;
+        let noise_on_screen = trail;
 
         // 拖影要把累积缓冲整块拷到屏幕。
         let copy_target = if trail {
@@ -2503,8 +2980,9 @@ impl Scene for GameScene {
         if copy_target.is_some()
             && (trail
                 || !self.res.no_effect
+                || self.res.has_noise_skin
                 || msaa
-                || self.res.config.low_resolution_mode)
+                || self.res.config.render_scale_factor() < 1.)
         {
             if let Some(target) = copy_target {
                 self.gl.flush();
@@ -2534,7 +3012,12 @@ impl Scene for GameScene {
                     });
                     self.gl.quad_gl.viewport(None);
                     self.chart.render_block_area(&mut self.res);
+                    if self.res.config.block_area_reveal {
+                        self.chart.render_noise_reveal(&self.res);
+                    }
                     crate::core::water::draw_water(&mut self.res);
+                    // 「谱面进岩浆」：拖影路径同样在拷屏之后补画（见上面 `noise_on_screen` 那条注释）。
+                    crate::core::lava::draw_lava(&mut self.res);
                 }
             }
         } else {

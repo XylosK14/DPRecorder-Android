@@ -1,3 +1,5 @@
+// wasm 上不编桌面/iOS 的输入框与文件选择，`ttl!` 在那里没有任何调用点。
+#[cfg(not(target_arch = "wasm32"))]
 crate::tl_file!("scene" ttl);
 
 mod ending;
@@ -10,11 +12,14 @@ mod loading;
 pub use loading::{BasicPlayer, LoadingScene, UpdateFn, UploadFn};
 
 use crate::{
-    ext::{draw_image, screen_aspect, LocalTask, RectExt, SafeTexture, ScaleType},
+    ext::{draw_image, screen_aspect, LocalTask, SafeTexture, ScaleType},
     judge::Judge,
     time::TimeManager,
     ui::{BillBoard, Dialog, Message, MessageHandle, MessageKind, TextPainter, Ui},
 };
+// 只有桌面输入框的 `render`（`TextInput`，见下面）用 `RectExt::rounded`。
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+use crate::ext::RectExt;
 use anyhow::{Error, Result};
 use cfg_if::cfg_if;
 use macroquad::prelude::*;
@@ -197,6 +202,12 @@ pub fn request_input_full(id: impl Into<String>, #[allow(unused_variables)] text
                     completion: 0 as ObjcId
                 ];
             }
+        } else if #[cfg(target_arch = "wasm32")] {
+            // 浏览器里没有原生输入框，用 `prompt`：取消返回 `None`，与其它端的「取消」一致
+            let entered = web_sys::window()
+                .and_then(|window| window.prompt_with_message_and_default(title, text).ok())
+                .flatten();
+            INPUT_TEXT.lock().unwrap().1 = entered;
         } else {
             // 桌面端：弹一个键盘输入框，而不是把剪贴板当结果直接返回。
             // 用 request id 去重：`Ui::input` 每帧都会调 `request_input`，重复入队会让框里的内容被不断重置。
@@ -595,7 +606,7 @@ impl Main {
             }
         }
         Judge::on_new_frame();
-        let mut touches = Judge::get_touches(1.0, false);
+        let mut touches = Judge::get_touches(1.0, 1.0);
         touches.iter_mut().for_each(f);
         #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
         let mut input_action = None;
@@ -721,6 +732,12 @@ impl Main {
     /// 当前播放时刻（游戏内时间，秒）。
     pub fn time(&self) -> f64 {
         self.tm.now()
+    }
+
+    /// 主循环或场景时间轴是否处于暂停态（wasm 播放页据此暂停页面侧的音频）。
+    /// 窗口失焦走 `pause` / `resume`，游戏内按空格走的是场景的 `foucus_pause`，两者都要算。
+    pub fn paused(&self) -> bool {
+        self.paused || self.tm.paused()
     }
 
     /// 把播放时刻拨到 `time`：分屏的副窗口靠它跟着主窗口走。

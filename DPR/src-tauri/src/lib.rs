@@ -7,16 +7,24 @@ dps::tl_file!("main" mtl);
 mod android_shims;
 #[cfg(target_os = "android")]
 mod uri_import;
+mod berry_convert;
 mod chart_config;
+mod color_hex;
 mod common;
+mod compare;
+mod debugger;
 mod dpe;
+mod drafts;
+mod ffmpeg_download;
 mod icon;
 mod ipc;
+mod lyrics;
 mod malody_convert;
 mod merge;
 mod noise_player;
 mod preview;
 mod render;
+mod score_calc;
 mod split;
 mod task;
 
@@ -47,7 +55,7 @@ use std::{
     time::SystemTime,
 };
 use task::{TaskQueue, TaskView};
-use tauri::{ipc::InvokeError, Manager, State, WindowEvent};
+use tauri::{ipc::InvokeError, Emitter, Manager, State, WindowEvent};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri_plugin_prevent_default::Flags;
 use tokio::{
@@ -61,6 +69,12 @@ use tracing::{error, info, warn};
 pub use dps::console;
 
 static ASSET_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// 主窗口最近一次「非最大化」的尺寸（逻辑像素，宽、高）。
+///
+/// `Resized` 在拖动窗口时连续触发，这里只记在内存里，关窗时再写 `config/window.toml`，
+/// 免得每拖一下都写一次文件。`None` 表示这次启动还没收到过 `Resized`。
+static MAIN_WINDOW_SIZE: std::sync::Mutex<Option<(u32, u32)>> = std::sync::Mutex::new(None);
 
 /// 找 `assets/` 目录：从 exe 目录开始逐级向上，取第一个存在 `assets/` 的那一层。
 ///
@@ -518,6 +532,86 @@ fn install_cli_panic_hook() {
 #[cfg(not(target_os = "android"))]
 fn trace_cli(_stage: &str) {}
 
+/// 把整个进程的任务栏标识钉成同一个 `AppUserModelID`。
+///
+/// 主窗口、编辑器窗口、调试窗口是同一个进程里的三个窗口，任务栏开着「合并按钮」时
+/// 它们要归到同一枚图标下面。不显式设置的话，后建的窗口偶尔会被当成另一个程序的窗口
+/// 单独占一格；设成同一个 ID 就没有这个问题。
+#[cfg(target_os = "windows")]
+fn set_taskbar_app_id() {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+    }
+
+    let app_id: Vec<u16> = "DaogeMM.DPRecorder\0".encode_utf16().collect();
+    // SAFETY: 传进去的是一段以 0 结尾的 UTF-16 缓冲，调用期间一直有效；
+    // 返回值只是 HRESULT，失败（比如系统太老）也不影响程序继续跑。
+    unsafe {
+        SetCurrentProcessExplicitAppUserModelID(app_id.as_ptr());
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_taskbar_app_id() {}
+
+/// 把记忆的窗口尺寸限制在当前显示器内：换到更小的屏幕后，上次在大屏上拉大的
+/// 窗口不至于整块落在屏幕外。拿不到显示器信息时只做下限保护。
+fn clamp_window_size(window: &tauri::WebviewWindow, width: u32, height: u32) -> (u32, u32) {
+    let mut width = width.max(640);
+    let mut height = height.max(360);
+    if let Ok(Some(monitor)) = window.current_monitor() {
+        let scale = window.scale_factor().unwrap_or(1.);
+        let screen = monitor.size().to_logical::<f64>(scale);
+        width = width.min((screen.width.round() as u32).max(640));
+        height = height.min((screen.height.round() as u32).max(360));
+    }
+    (width, height)
+}
+
+/// `Resized` 连续触发时只更新内存；最大化 / 全屏的尺寸不代表「上次大小」，跳过。
+fn remember_main_window_size(window: &tauri::Window, size: tauri::PhysicalSize<u32>) {
+    if window.is_maximized().unwrap_or(false)
+        || window.is_fullscreen().unwrap_or(false)
+        || window.is_minimized().unwrap_or(false)
+    {
+        return;
+    }
+    let scale = window.scale_factor().unwrap_or(1.);
+    let logical = size.to_logical::<f64>(scale);
+    let width = logical.width.round() as u32;
+    let height = logical.height.round() as u32;
+    if width < 320 || height < 200 {
+        return;
+    }
+    if let Ok(mut slot) = MAIN_WINDOW_SIZE.lock() {
+        *slot = Some((width, height));
+    }
+}
+
+/// 关主窗口前把尺寸落盘。最大化时用最后一次非最大化的尺寸，而不是整屏尺寸。
+fn save_main_window_size(window: &tauri::Window) {
+    let maximized = window.is_maximized().unwrap_or(false);
+    let remembered = MAIN_WINDOW_SIZE.lock().ok().and_then(|it| *it);
+    let size = remembered.or_else(|| {
+        let size = window.inner_size().ok()?;
+        let scale = window.scale_factor().unwrap_or(1.);
+        let logical = size.to_logical::<f64>(scale);
+        Some((logical.width.round() as u32, logical.height.round() as u32))
+    });
+    let Some((width, height)) = size else {
+        return;
+    };
+    let state = common::WindowState {
+        width,
+        height,
+        maximized,
+    };
+    if let Err(err) = common::save_window_state(state) {
+        warn!("[窗口] 保存窗口大小失败：{}", common::error_chain(&err));
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() -> Result<()> {
     // 安卓：带参数的进程是命令行角色（渲染 / 预览），不建 Tauri App。
@@ -530,6 +624,7 @@ pub fn run() -> Result<()> {
     }
 
     common::init_console();
+    set_taskbar_app_id();
 
     // 文案只有简体中文：不让 `sys_locale` 挑（英文系统上会挑到 en-US，提示就成英文了）。
     // 放在最前面 —— 下面任何 `mtl!` / `tl!` 都比这里晚。
@@ -540,6 +635,22 @@ pub fn run() -> Result<()> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             ensure_webview_data_dir(dir);
+        }
+    }
+
+    // 编辑窗口的预览区里，引擎用 cpal 的 WebAudio 后端自己建 AudioContext 出声；没有用户手势时
+    // 浏览器的自动播放策略会把刚建的上下文挂成 suspended，听起来就是「一点声音都没有」。
+    // 桌面程序自己的窗口不需要这条策略，于是在建 WebView2 环境之前就把它加进启动参数
+    // （WebView2 只认环境创建时的那一份，两个窗口各传一份会撞 0x8007139F）。
+    // 调试时外部已经用这个变量传了别的参数（比如 --remote-debugging-port），就在后面追加。
+    {
+        let mut args = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+        if !args.contains("autoplay-policy") {
+            if !args.is_empty() {
+                args.push(' ');
+            }
+            args.push_str("--autoplay-policy=no-user-gesture-required");
+            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args);
         }
     }
 
@@ -571,13 +682,22 @@ pub fn run() -> Result<()> {
                 .build(),
         );
 
-    let builder = builder.manage(TaskQueue::new())
+    let builder = builder
+        .manage(TaskQueue::new())
+        .setup(|_app| {
+            // 安装包只写 ProgID 与文件类型；装完第一次启动把曲绘图标处理器补上，
+            // 用户不用再去设置页点「关联到本程序」。非 Windows 上相关命令不存在，调用为空操作。
+            ensure_pez_icon_handlers();
+            Ok(())
+        })
             .invoke_handler(tauri::generate_handler![
                 exit_program,
                 open_output_folder,
                 open_dir,
                 reveal_in_dir,
                 open_external,
+                set_pez_default,
+                open_default_apps_settings,
                 preview_chart,
                 preview_tweakoffset,
                 preview_play,
@@ -606,11 +726,46 @@ pub fn run() -> Result<()> {
             get_noise_player_dir_path,
             get_dpe_output_dir_path,
             get_dpe_modify_dir_path,
+            stage_chart_to_editor,
+            open_editor_folder,
+            list_editor_charts,
+            list_editor_chart_files,
+            read_editor_chart_file,
+            open_editor_window,
+            editor_context,
+            set_editor_draft,
+            list_editor_drafts,
+            load_editor_draft,
+            create_editor_draft,
+            save_editor_draft,
+            delete_editor_draft,
+            open_editor_drafts_folder,
+            import_editor_media,
+            import_editor_media_dir,
+            read_editor_media,
+            parse_editor_lyrics,
+            missing_editor_media,
+            export_editor_draft,
             dpe_preview,
             dpe_generate_modified,
             malody_convert::dpe_malody_probe,
             malody_convert::dpe_malody_convert,
             malody_convert::get_dpe_malody_dir_path,
+            score_calc::score_calc_probe,
+            score_calc::score_calc_plan,
+            score_calc::score_calc_write,
+            score_calc::get_dpe_score_dir_path,
+            berry_convert::dpe_berry_probe,
+            berry_convert::dpe_berry_convert,
+            berry_convert::get_dpe_berry_dir_path,
+            debugger::open_debug_window,
+            debugger::debug_context,
+            debugger::debug_chart_files,
+            debugger::debug_appendant_file,
+            debugger::default_skin_pack,
+            render::chart_animation_defaults,
+            render::save_chart_animation,
+            render::debug_preview_config,
                 get_app_dir,
                 get_respack_dir_path,
                 get_appendant_dir_path,
@@ -628,6 +783,8 @@ pub fn run() -> Result<()> {
                 check_ffmpeg,
                 get_ffmpeg_path,
                 check_ffmpeg_filter,
+                download_ffmpeg,
+                cancel_ffmpeg_download,
                 get_encoder,
                 test_encoder,
                 export_pez,
@@ -643,20 +800,24 @@ pub fn run() -> Result<()> {
         noise_player::noise_player_outputs,
                 merge::merge_charts,
                 merge::dpe_merge_charts,
+                compare::dpe_compare_charts,
+                compare::dpe_compare_outputs,
             ])
-            .on_window_event(|_, event| match event {
-                //WindowEvent::CloseRequested { api, .. } => {
+            .on_window_event(|window, event| match event {
+                // 关主窗口 = 退出整个程序；编辑窗口与调试窗口是独立窗口，关掉它们只关掉自己。
                 WindowEvent::CloseRequested { .. } => {
-                    /*event
-                    .window()
-                    .app_handle()
-                    .tray_handle()
-                    .get_item("toggle")
-                    .set_title(mtl!("tray-show"))
-                    .unwrap();*/
-                    exit_program(0);
-                    //event.window().hide().unwrap();
-                    //api.prevent_close();
+                    if window.label() != EDITOR_WINDOW_LABEL
+                        && window.label() != debugger::DEBUG_WINDOW_LABEL
+                    {
+                        save_main_window_size(window);
+                        exit_program(0);
+                    }
+                }
+                // 只记主窗口：编辑 / 调试窗口是固定尺寸的浮动工具窗。
+                WindowEvent::Resized(size) => {
+                    if window.label() == "main" {
+                        remember_main_window_size(window, *size);
+                    }
                 }
                 _ => {}
             })
@@ -723,6 +884,18 @@ pub fn run() -> Result<()> {
 
     let config = common::read_config()?;
     let is_gui = std::env::args().len() == 1;
+
+    // 主窗口尺寸：记忆上次的（`config/window.toml`），没有记录就用默认小窗口。
+    //
+    // 恢复动作留到 `RunEvent::Ready` 再做：`build()` 之后、事件循环开始之前对窗口调
+    // `set_size` / `maximize`，窗口仍然是 `tauri.conf.json` 里那个 1280×720 的初始状态，
+    // 两个调用都不会落到窗口上（实测：记下的 2560×1410 与最大化都恢复不出来，窗口还是
+    // 默认小窗）。Ready 之后事件循环已在跑，尺寸与最大化才真的生效。
+    let mut restore_window = if is_gui {
+        Some(common::read_window_state())
+    } else {
+        None
+    };
 
     // 上次的队列等配置目录登记好之后再读回：`TaskQueue::new()` 比这里早，那时还没有
     // `CONFIG_DIR`，读不到 tasks.json。只有 GUI 进程管这个队列 —— CLI 的渲染 / 预览进程
@@ -864,7 +1037,32 @@ pub fn run() -> Result<()> {
         hide_cmd();
     }
 
-    app.run(|_, _| {});
+    app.run(move |app_handle, event| {
+        // 上一次退出时的窗口状态：等事件循环真正跑起来（`RunEvent::Ready`）之后再恢复，
+        // 这时窗口已经创建并显示，`set_size` / `maximize` 才会落到窗口上。
+        if restore_window.is_none() || !matches!(event, tauri::RunEvent::Ready) {
+            return;
+        }
+        let Some(state) = restore_window.take() else {
+            return;
+        };
+        let Some(window) = app_handle.get_webview_window("main") else {
+            return;
+        };
+        let (width, height) = clamp_window_size(&window, state.width, state.height);
+        if let Ok(mut slot) = MAIN_WINDOW_SIZE.lock() {
+            *slot = Some((width, height));
+        }
+        if let Err(err) = window.set_size(tauri::LogicalSize::new(width as f64, height as f64)) {
+            warn!("[窗口] 恢复窗口大小失败：{}", err);
+        }
+        #[cfg(desktop)]
+        if state.maximized {
+            if let Err(err) = window.maximize() {
+                warn!("[窗口] 恢复最大化状态失败：{}", err);
+            }
+        }
+    });
 
     Ok(())
 }
@@ -888,6 +1086,381 @@ fn exit_program(code: i32) {
         }
     }*/
     std::process::exit(code);
+}
+
+/// `.pez` 默认打开方式在注册表里的 ProgID。
+const PEZ_PROG_ID: &str = "DPRecorder.pez";
+
+/// `.pez` 曲绘图标处理器的 CLSID，必须与 `DPR/pez-icon` 里的
+/// `CLSID_PEZ_ICON` 一致。
+const PEZ_ICON_CLSID: &str = "{8b2f0c4e-5a6d-4b7e-9c31-2f7d5a8e6b40}";
+
+/// 曲绘图标处理器的 DLL 文件名，随安装包放在 exe 旁边。
+const PEZ_ICON_DLL: &str = "pez_icon.dll";
+
+/// 曲绘图标处理器副本在用户目录里的存放处（`%LOCALAPPDATA%\DPRecorder`）。
+fn pez_icon_cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        return Some(PathBuf::from(dir).join("DPRecorder"));
+    }
+    std::env::var_os("USERPROFILE")
+        .map(|home| PathBuf::from(home).join("AppData").join("Local").join("DPRecorder"))
+}
+
+/// FNV-1a 64 位：只用来给 DLL 副本起一个跟内容绑定的名字。
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// 把 exe 旁边的 `pez_icon.dll` 部署到用户目录，返回**该注册的那一份**路径。
+///
+/// 不能直接注册 exe 旁边那份：开发时 exe 在 `target\debug` 里，资源管理器一旦把那里
+/// 的 DLL 映射进自己的进程，下一次 `cargo build` 复制资源就会报
+/// `另一个程序正在使用此文件。 (os error 32)`，只能杀掉资源管理器才能继续构建。
+/// 注册用户目录里的副本之后，构建产物那份只被读、不会被映射。
+///
+/// 副本名带内容指纹（长度 + FNV-1a 哈希），升级后是**换一个新文件名**而不是覆盖旧文件：
+/// 旧副本可能正被资源管理器映射着，覆盖必然失败。认不出来的旧副本删得掉就顺手删。
+///
+/// 取不到用户目录（或读写失败）时退回 exe 旁边那份，功能优先，构建被占用的问题也就
+/// 只在这种极端情况下才会回来。
+fn pez_icon_registered_dll() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let source = exe.parent()?.join(PEZ_ICON_DLL);
+    let bytes = std::fs::read(&source).ok()?;
+    let Some(dir) = pez_icon_cache_dir() else {
+        return Some(source);
+    };
+    let name = format!("pez_icon_{}_{:08x}.dll", bytes.len(), fnv1a(&bytes) as u32);
+    let target = dir.join(name);
+    if !target.is_file() {
+        if std::fs::create_dir_all(&dir).is_err() {
+            return Some(source);
+        }
+        // 先写临时文件再改名：目标名还不存在，改名不会撞上「文件已被映射」。
+        let temp = dir.join("pez_icon.tmp");
+        if std::fs::write(&temp, &bytes).is_err() || std::fs::rename(&temp, &target).is_err() {
+            let _ = std::fs::remove_file(&temp);
+            if !target.is_file() {
+                return Some(source);
+            }
+        }
+    }
+    // 清掉旧版本留下的副本；正被资源管理器映射着的那份删不掉，忽略即可。
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path == target {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("pez_icon_") && name.ends_with(".dll") {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    Some(target)
+}
+
+/// 用 `reg.exe` 写一个字符串值；`name` 为空串表示写键的默认值（`/ve`）。
+///
+/// 走 `reg.exe` 而不是直接调 `RegSetValueExW`：这里只写几个 `HKCU` 下的键，
+/// 命令行够用，也不用把 winapi 的注册表句柄与错误码再包一层。
+fn reg_set_string(key: &str, name: &str, value: &str) -> Result<()> {
+    let mut cmd = std::process::Command::new("reg");
+    cmd.arg("add").arg(key);
+    if name.is_empty() {
+        cmd.arg("/ve");
+    } else {
+        cmd.arg("/v").arg(name);
+    }
+    cmd.arg("/t").arg("REG_SZ").arg("/d").arg(value).arg("/f");
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW：不要闪一个黑框
+    }
+    let status = cmd
+        .status()
+        .with_context(|| format!("执行 reg.exe 失败：{key}"))?;
+    if !status.success() {
+        bail!("写注册表失败：{key} 下的 {}", if name.is_empty() { "默认值" } else { name });
+    }
+    Ok(())
+}
+
+/// 删掉某个键下的一个值；`name` 为空串表示默认值（`/ve`）。删不存在的值不算错。
+fn reg_delete_value(key: &str, name: &str) {
+    let mut cmd = std::process::Command::new("reg");
+    cmd.arg("delete").arg(key);
+    if name.is_empty() {
+        cmd.arg("/ve");
+    } else {
+        cmd.arg("/v").arg(name);
+    }
+    cmd.arg("/f");
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    // 删不存在的值会返回非 0，这里只是清理旧注册，失败不影响主流程。
+    let _ = cmd.status();
+}
+
+/// 读某个键下的一个字符串值；`name` 为空串表示默认值。读不到返回 `None`。
+fn reg_query_value(key: &str, name: &str) -> Option<String> {
+    let mut cmd = std::process::Command::new("reg");
+    cmd.arg("query").arg(key);
+    if name.is_empty() {
+        cmd.arg("/ve");
+    } else {
+        cmd.arg("/v").arg(name);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        // 形如 `    (Default)    REG_SZ    D:\xxx\DPRecorder.exe,0`
+        let Some(index) = line.find("REG_SZ") else {
+            continue;
+        };
+        return Some(line[index + "REG_SZ".len()..].trim().to_string());
+    }
+    None
+}
+
+/// 需要挂曲绘图标处理器的 ProgID：自己的一个，加上「实际生效且指向本程序」的那一个。
+///
+/// `.pez` 的默认打开方式可能停在旧安装写下的 ProgID 上（`UserChoice` 锁死之后改不动），
+/// 只要那个 ProgID 确实指向 DPRecorder.exe，就也给它的 `shellex` 挂一份。
+fn pez_icon_progs() -> Vec<String> {
+    let mut progs = vec![PEZ_PROG_ID.to_string()];
+    if let Some(effective) = reg_query_value(
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.pez\UserChoice",
+        "ProgId",
+    ) {
+        let ours = reg_query_value(
+            &format!(r"HKCU\Software\Classes\{effective}\DefaultIcon"),
+            "",
+        )
+        .map(|icon| icon.to_ascii_lowercase().contains("dprecorder.exe"))
+        .unwrap_or(false);
+        if ours && !effective.eq_ignore_ascii_case(PEZ_PROG_ID) {
+            progs.push(effective);
+        }
+    }
+    progs
+}
+
+/// 把曲绘图标处理器写成 / 清掉。
+///
+/// `dll` 存在时写 CLSID 的 `InprocServer32` 和各 ProgID 的 `shellex\IconHandler`；
+/// 不存在（比如直接从源码目录跑）时删掉 IconHandler，让资源管理器退回静态图标。
+fn write_pez_icon_handlers(dll: &Path, progs: &[String]) -> Result<()> {
+    let clsid = format!(r"HKCU\Software\Classes\CLSID\{PEZ_ICON_CLSID}");
+    for prog in progs {
+        let handler = format!(r"HKCU\Software\Classes\{prog}\shellex\IconHandler");
+        if dll.is_file() {
+            reg_set_string(
+                &format!(r"{clsid}\InprocServer32"),
+                "",
+                &dll.to_string_lossy(),
+            )?;
+            reg_set_string(
+                &format!(r"{clsid}\InprocServer32"),
+                "ThreadingModel",
+                "Apartment",
+            )?;
+            reg_set_string(&handler, "", PEZ_ICON_CLSID)?;
+        } else {
+            reg_delete_value(&handler, "");
+        }
+    }
+    Ok(())
+}
+
+/// 启动时补齐曲绘图标处理器。
+///
+/// 安装包只创建 ProgID 与文件类型，不写 CLSID 和 IconHandler；装完第一次启动补上，
+/// 用户不用再去设置页点「关联到本程序」。已经是对的就不重复写注册表，失败只记日志。
+fn ensure_pez_icon_handlers() {
+    let progs = pez_icon_progs();
+    let Some(dll) = pez_icon_registered_dll() else {
+        // DLL 不在（比如从源码目录直接跑）：把旧注册清掉，让资源管理器退回静态图标。
+        let _ = write_pez_icon_handlers(Path::new(""), &progs);
+        return;
+    };
+    let dll_text = dll.to_string_lossy().into_owned();
+    let server_ok = reg_query_value(
+        &format!(r"HKCU\Software\Classes\CLSID\{PEZ_ICON_CLSID}\InprocServer32"),
+        "",
+    )
+    .map(|value| value.eq_ignore_ascii_case(&dll_text))
+    .unwrap_or(false);
+    let handlers_ok = progs.iter().all(|prog| {
+        reg_query_value(
+            &format!(r"HKCU\Software\Classes\{prog}\shellex\IconHandler"),
+            "",
+        )
+        .map(|value| value.eq_ignore_ascii_case(PEZ_ICON_CLSID))
+        .unwrap_or(false)
+    });
+    if server_ok && handlers_ok {
+        return;
+    }
+    match write_pez_icon_handlers(&dll, &progs) {
+        Ok(()) => info!("[图标] 已为 .pez 注册曲绘图标处理器（{}）", dll.display()),
+        Err(err) => warn!("[图标] 注册曲绘图标处理器失败：{err:#}"),
+    }
+}
+
+/// 某个键下有没有指定值（看 `reg query` 的退出码，不解析输出）。
+fn reg_has_value(key: &str, name: &str) -> bool {
+    let mut cmd = std::process::Command::new("reg");
+    cmd.arg("query").arg(key).arg("/v").arg(name);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.status().map(|status| status.success()).unwrap_or(false)
+}
+
+/// 把 `.pez` 的默认打开方式指到当前程序。
+///
+/// 只写 `HKCU`（不需要管理员权限）：注册 `DPRecorder.pez` 这个 ProgID，把它的图标与
+/// `shell\open\command` 指到当前 exe，再把 `.pez` 的 `OpenWithProgids` 补上。
+///
+/// Windows 10 起「用户选择」（`Explorer\FileExts\.pez\UserChoice`）优先于
+/// `Software\Classes\.pez` 的默认值：有它时本函数**不动**默认值，只把候选补上并返回
+/// `"blocked"`，由前端把用户引到系统的默认应用页去手选；没有它才顺手把默认值写成
+/// 本 ProgID，返回 `"applied"`。
+#[tauri::command]
+fn set_pez_default() -> Result<String, InvokeError> {
+    (|| {
+        let exe = std::env::current_exe().context("取当前程序路径失败")?;
+        let exe = exe.to_string_lossy().into_owned();
+        let prog = format!(r"HKCU\Software\Classes\{PEZ_PROG_ID}");
+        reg_set_string(&prog, "", "RPE Chart Bundle")?;
+        reg_set_string(&format!(r"{prog}\DefaultIcon"), "", &format!("\"{exe}\",0"))?;
+        reg_set_string(
+            &format!(r"{prog}\shell\open\command"),
+            "",
+            &format!("\"{exe}\" \"%1\""),
+        )?;
+        // 「打开方式」与系统默认应用页里显示的是 `Applications\<exe>` 这一份注册，
+        // 名字取 exe 文件名（DPRecorder）；只写 ProgID 的话列表里会显示成类型名
+        // 「RPE Chart Bundle」，图标也要单独指一次。
+        let exe_name = std::path::Path::new(&exe)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .context("取 exe 文件名失败")?;
+        let app_name = std::path::Path::new(&exe)
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "DPRecorder".to_string());
+        let app = format!(r"HKCU\Software\Classes\Applications\{exe_name}");
+        reg_set_string(&format!(r"{app}\FriendlyAppName"), "", &app_name)?;
+        reg_set_string(&format!(r"{app}\DefaultIcon"), "", &format!("\"{exe}\",0"))?;
+        reg_set_string(
+            &format!(r"{app}\shell\open\command"),
+            "",
+            &format!("\"{exe}\" \"%1\""),
+        )?;
+        reg_set_string(&format!(r"{app}\SupportedTypes"), ".pez", "")?;
+        // 候选列表：默认值被 UserChoice 挡住时，右键「打开方式」里仍能看到本程序
+        reg_set_string(
+            r"HKCU\Software\Classes\.pez\OpenWithProgids",
+            PEZ_PROG_ID,
+            "",
+        )?;
+
+        // 曲绘图标：把 pez-icon crate 编出的 DLL 注册成 ProgID 的 `shellex\IconHandler`，
+        // 资源管理器画 `.pez` 图标时会先让这个进程内组件按文件里的曲绘取图。
+        // 除了自己的 ProgID，实际生效且指向本程序的那一个也挂一份；DLL 不存在时清掉旧值。
+        // 注册的是用户目录里的副本，exe 旁边那份只当素材（见 `pez_icon_registered_dll`）。
+        let icon_dll = pez_icon_registered_dll().unwrap_or_else(|| {
+            std::path::Path::new(&exe).with_file_name(PEZ_ICON_DLL)
+        });
+        write_pez_icon_handlers(&icon_dll, &pez_icon_progs())?;
+
+        let blocked = reg_has_value(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.pez\UserChoice",
+            "ProgId",
+        );
+        if !blocked {
+            reg_set_string(r"HKCU\Software\Classes\.pez", "", PEZ_PROG_ID)?;
+        }
+
+        // 通知外壳关联变了，否则资源管理器会继续用缓存里的旧图标。
+        // winapi 0.3.9 没导出 SHChangeNotify，这里按 shell32 的签名自己声明一份。
+        #[cfg(target_os = "windows")]
+        unsafe {
+            #[link(name = "shell32")]
+            extern "system" {
+                fn SHChangeNotify(
+                    w_event_id: i32,
+                    u_flags: u32,
+                    dw_item1: *const std::ffi::c_void,
+                    dw_item2: *const std::ffi::c_void,
+                );
+            }
+            const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+            const SHCNF_IDLIST: u32 = 0;
+            SHChangeNotify(
+                SHCNE_ASSOCCHANGED,
+                SHCNF_IDLIST,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+        }
+        info!(
+            "[关联] .pez -> {}（{}）",
+            exe,
+            if blocked { "blocked" } else { "applied" }
+        );
+        Ok(if blocked { "blocked" } else { "applied" }.to_string())
+    })()
+    .map_err(InvokeError::from_anyhow)
+}
+
+/// 打开 Windows 的「默认应用」设置页，供 `set_pez_default` 被 UserChoice 挡住时兜底。
+#[cfg(target_os = "windows")]
+#[tauri::command]
+fn open_default_apps_settings() -> Result<(), InvokeError> {
+    (|| {
+        start_via_cmd("ms-settings:defaultapps")?;
+        Ok(())
+    })()
+    .map_err(InvokeError::from_anyhow)
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tauri::command]
+fn open_default_apps_settings() -> Result<(), InvokeError> {
+    Ok(())
 }
 
 /// 用资源管理器打开一个**目录**。
@@ -1411,7 +1984,7 @@ async fn dpe_preview(path: String, config: render::RenderConfig) -> Result<(), I
             .arg("--standalone");
         cmd.arg("--config").arg(&config_path);
         // 与 DPR 自己的预览同一条设置：全屏谱面预览开着就全屏起窗
-        if common::read_config().map(|it| it.preview_fullscreen).unwrap_or(true) {
+        if common::read_config().map(|it| it.preview_fullscreen).unwrap_or(false) {
             cmd.arg("--fullscreen");
         }
         cmd.stdin(Stdio::null())
@@ -1683,20 +2256,23 @@ async fn move_task(queue: State<'_, TaskQueue>, id: u32, index: usize) -> Result
     Ok(())
 }
 
-/// 程序认得的七个包：包名（`appendant/` 下的 zip 或同名目录）、界面显示的文件名、必需文件表。
+/// 程序认得的附带包：包名（`appendant/` 下的 zip 或同名目录）、界面显示的文件名、必需文件表。
 ///
 /// `appendant/` 里的皮肤不进资源包下拉框 —— 那是一组程序自己按场合挑的包（official 当默认、
-/// retri 给「报应SP」、spas 给「痉挛SP」、qzk 给「QZKAGO」、rr 给「Rr」），不是给用户选的。
-const APPENDANT_PACKS: [(&str, &str, &[&str]); 9] = [
+/// retri 给「报应SP」、spas 给「痉挛SP」、qzk 给「QZKAGO」、rr 给「Rr」、cp 给「Clock Paradox」、
+/// message 给「MessageSP」），不是给用户选的。
+const APPENDANT_PACKS: [(&str, &str, &[&str]); 11] = [
     (appendant::OFFICIAL, "appendant.official.zip", appendant::SKIN_FILES),
     (appendant::OLD, "appendant.old.zip", appendant::SKIN_FILES),
     (appendant::RETRI, "appendant.retri.zip", appendant::SKIN_FILES),
     (appendant::LAVA, "appendant.lava.zip", appendant::LAVA_FILES),
     (appendant::WATER, "appendant.water.zip", appendant::WATER_FILES),
+    (appendant::LAVAFALL, "appendant.lavafall.zip", appendant::LAVAFALL_FILES),
     (appendant::SPAS, "appendant.spas.zip", appendant::SPAS_FILES),
     (appendant::QZK, "appendant.qzk.zip", appendant::QZK_FILES),
     (appendant::RR, "appendant.rr.zip", appendant::SKIN_FILES),
     (appendant::CP, "appendant.cp.zip", appendant::CP_FILES),
+    (appendant::MESSAGE, "appendant.message.zip", appendant::MESSAGE_FILES),
 ];
 
 #[derive(Serialize)]
@@ -1743,7 +2319,13 @@ fn pack_candidates(dir: &Path) -> Vec<(String, PathBuf)> {
 fn get_respacks() -> Result<Vec<RespackInfo>, InvokeError> {
     (|| {
         let dir = respack_dir()?;
-        Ok(pack_candidates(&dir)
+        let mut candidates = pack_candidates(&dir);
+        // Milthm 皮肤体积大、放在 `appendant/` 里（不随安装包），但它是给用户挑的界面皮肤，
+        // 所以也列进下拉框；zip 优先、其次同名目录，判据与 `appendant::pack_in` 一致。
+        if let Some(path) = appendant::dir().and_then(|dir| appendant::pack_in(&dir, appendant::MILTHM)) {
+            candidates.push(("Milthm".to_owned(), path));
+        }
+        Ok(candidates
             .into_iter()
             .map(|(name, path)| {
                 let missing: Vec<String> = appendant::missing_files(&path, appendant::SKIN_FILES)
@@ -1947,6 +2529,709 @@ fn get_dpe_modify_dir_path() -> Result<String, InvokeError> {
     common::dpe_output_dir(common::DPE_MODIFY_DIR)
         .map(|path| path.to_string_lossy().to_string())
         .map_err(InvokeError::from_anyhow)
+}
+
+/// 编辑窗口加载谱面：把源谱面复制/解包进 `<程序目录>/dpe/editor/charts`，返回**解包后目录**的路径。
+///
+/// 编辑窗口只动这份副本，用户拖进来的原文件不受影响；重名时由
+/// [`common::stage_chart_in_editor`] 另起名字，覆盖不到已有的目录。
+#[tauri::command]
+fn stage_chart_to_editor(path: String) -> Result<String, InvokeError> {
+    (|| {
+        let dest = common::stage_chart_in_editor(Path::new(&path))?;
+        info!("[编辑窗口] 摊开谱面 {} → {}", path, dest.display());
+        Ok(dest.to_string_lossy().to_string())
+    })()
+    .map_err(InvokeError::from_anyhow)
+}
+
+/// 编辑窗口的谱面目录：`<程序目录>/dpe/editor/charts`，打开它（没有就先建）。
+#[tauri::command]
+fn open_editor_folder() -> Result<(), InvokeError> {
+    (|| {
+        let dir = common::editor_charts_dir()?;
+        info!("[编辑窗口] 打开谱面列表文件夹 {}", dir.display());
+        open_folder(&dir)?;
+        Ok(())
+    })()
+    .map_err(InvokeError::from_anyhow)
+}
+
+/// 编辑窗口的标签：独立于主窗口的一个 webview（`index.html?editor=1`）。
+const EDITOR_WINDOW_LABEL: &str = "editor";
+
+/// 主窗口又点了另一张谱面 / 换了草稿时发给编辑窗口的事件：窗口开着就换内容，不另开第二个。
+const EDITOR_DRAFT_EVENT: &str = "editor-draft-changed";
+
+/// 编辑窗口当前在编辑的草稿 id。
+///
+/// 不塞进窗口的 URL：窗口起来之后本来就要读草稿内容，统一从这里取省一次编解码。
+static EDITOR_DRAFT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// 切到某个草稿（编辑窗口自己新建 / 切换草稿时调）。
+///
+/// 记下来是为了「主窗口再点同一张谱面」时能认出这个窗口已经在编辑那个草稿了。
+#[tauri::command]
+fn set_editor_draft(id: String) -> Result<(), InvokeError> {
+    *EDITOR_DRAFT.lock().unwrap() = Some(id);
+    Ok(())
+}
+
+/// 决定这次要开哪个草稿：给了 id 就用它，只给谱面路径就找一份引用了它的草稿、没有就新建。
+async fn resolve_editor_draft(path: Option<String>, draft: Option<String>) -> Result<String> {
+    if let Some(id) = draft {
+        return Ok(id);
+    }
+    let Some(path) = path else {
+        return Ok(drafts::create(None)?.id);
+    };
+    if let Some(existing) = drafts::find_by_chart(&path) {
+        return Ok(existing.id);
+    }
+
+    // 新草稿：只把用户点名的那份谱面挂到「谱面」轨道上，名字先照曲名起
+    // （解析不出来就留自动编号的名字）。音乐与曲绘由用户自己往轨道上放。
+    // 路径可能是一个摊开的谱面包目录，这时挑出目录里真正的谱面文件。
+    let mut created = drafts::create(None)?;
+    if let Ok(info) = load_editor_chart_info(Path::new(&path)).await {
+        if !info.name.trim().is_empty() {
+            created.name = info.name.clone();
+        }
+    }
+    let chart = if Path::new(&path).is_dir() {
+        drafts::chart_file_in(Path::new(&path))
+    } else {
+        Some(Path::new(&path).to_path_buf())
+    };
+    if let Some(chart) = chart {
+        if let Ok(media) = drafts::media_from_path(&chart) {
+            created.assign(media);
+        }
+    }
+    Ok(drafts::save(created)?.id)
+}
+
+/// 打开编辑窗口 —— 独立窗口，不是主窗口里的一页。
+///
+/// 三种进法：`draft` 给了就直接开那个草稿；只给 `path`（主窗口「谱面修改」点了一张谱面）
+/// 就找引用这份谱面的草稿、没有就新建一个把谱面挂上去；两个都没给就开一个新草稿。
+///
+/// 已经开着时不再开第二个：把焦点切过去，再发 `editor-draft-changed` 让它换草稿
+/// （窗口位置、大小都是用户自己调的，关掉重开就全丢了）。
+///
+/// **必须是 `async fn`**：同步命令跑在主线程上，而建窗口要等主线程的
+/// 事件循环，同步写法会把两边互相等死（界面看起来没反应）。
+#[cfg(desktop)]
+#[tauri::command]
+async fn open_editor_window(
+    app: tauri::AppHandle,
+    path: Option<String>,
+    draft: Option<String>,
+) -> Result<(), InvokeError> {
+    let id = resolve_editor_draft(path, draft)
+        .await
+        .map_err(InvokeError::from_anyhow)?;
+    *EDITOR_DRAFT.lock().unwrap() = Some(id.clone());
+
+    (|| {
+        if let Some(window) = app.get_webview_window(EDITOR_WINDOW_LABEL) {
+            window.set_focus()?;
+            window.emit(EDITOR_DRAFT_EVENT, id.clone())?;
+            return Ok(());
+        }
+
+        let window = tauri::WebviewWindowBuilder::new(
+            &app,
+            EDITOR_WINDOW_LABEL,
+            tauri::WebviewUrl::App("index.html?editor=1".into()),
+        )
+        // 无系统标题栏：和主窗口一样，标题栏由页面自己画（那条 `.editor-titlebar`
+        // 同时是拖拽区与窗口按钮），否则会多出一条重复的标题栏。
+        .title("DPEditor")
+        .decorations(false)
+        .inner_size(1600.0, 1000.0)
+        .min_inner_size(1100.0, 700.0)
+        .build()?;
+
+        // 后建的窗口不一定拿到前台激活，显式抬到前面。
+        window.unminimize()?;
+        window.show()?;
+        window.set_focus()?;
+
+        info!("[编辑窗口] 打开编辑窗口：草稿 {id}");
+        Ok(())
+    })()
+    .map_err(InvokeError::from_anyhow)
+}
+
+/// 移动端没有独立编辑窗口：保留同名命令以便 invoke_handler 注册，前端不会调用。
+#[cfg(mobile)]
+#[tauri::command]
+async fn open_editor_window(
+    _app: tauri::AppHandle,
+    _path: Option<String>,
+    _draft: Option<String>,
+) -> Result<(), InvokeError> {
+    Ok(())
+}
+
+/// 编辑窗口启动时问「我要编辑哪个草稿」。
+#[tauri::command]
+fn editor_context() -> Option<String> {
+    EDITOR_DRAFT.lock().unwrap().clone()
+}
+
+/// 草稿列表（最近改过的排前面），编辑窗口的「草稿」菜单用它。
+#[tauri::command]
+fn list_editor_drafts() -> Result<Vec<drafts::EditorDraft>, InvokeError> {
+    drafts::list().map_err(InvokeError::from_anyhow)
+}
+
+/// 读一个草稿。
+#[tauri::command]
+fn load_editor_draft(id: String) -> Result<drafts::EditorDraft, InvokeError> {
+    drafts::load(&id).map_err(InvokeError::from_anyhow)
+}
+
+/// 新建一个空草稿（名字缺省时自动编号）。
+#[tauri::command]
+fn create_editor_draft(name: Option<String>) -> Result<drafts::EditorDraft, InvokeError> {
+    drafts::create(name).map_err(InvokeError::from_anyhow)
+}
+
+/// 保存草稿（轨道上放了什么、名字改没改都在这里面）。
+#[tauri::command]
+fn save_editor_draft(draft: drafts::EditorDraft) -> Result<drafts::EditorDraft, InvokeError> {
+    drafts::save(draft).map_err(InvokeError::from_anyhow)
+}
+
+/// 删掉一个草稿（连同它那个目录）。
+#[tauri::command]
+fn delete_editor_draft(id: String) -> Result<(), InvokeError> {
+    (|| Ok(drafts::remove(&id)?))().map_err(InvokeError::from_anyhow)
+}
+
+/// 打开草稿目录：`<程序目录>/dpe/editor/drafts`。
+#[tauri::command]
+fn open_editor_drafts_folder() -> Result<(), InvokeError> {
+    (|| {
+        let dir = drafts::drafts_dir()?;
+        info!("[编辑窗口] 打开草稿目录 {}", dir.display());
+        open_folder(&dir)?;
+        Ok(())
+    })()
+    .map_err(InvokeError::from_anyhow)
+}
+
+/// 把用户挑中的文件包成素材项（**不复制文件**，只记路径）。
+///
+/// 认不出种类的那些跳过：一次挑十个文件里混了一个 `.txt`，不该让整次导入失败；
+/// 一个都没认出来才报错，由前端提示支持哪些格式。
+///
+/// 拖进来的是文件夹时把它里面的素材摊开收进来（往后最多三十一层，跳过以 `.` 开头的项），
+/// 但目录本身永远不当成「一张谱面」——谱面轨道只收谱面文件。`.pez` / `.zip` 不按文件收：
+/// 解开成一层文件夹，素材库按包名建文件夹装它里面的东西。
+#[tauri::command]
+fn import_editor_media(paths: Vec<String>) -> Result<Vec<drafts::MediaInDir>, InvokeError> {
+    (|| Ok(drafts::media_import(&paths)?))().map_err(InvokeError::from_anyhow)
+}
+
+/// 把一个文件夹里认得出的素材全部包成素材项（同样只记路径，不复制）。
+///
+/// 用给素材库的「导入素材 → 选文件夹」：谱面包目录里那些 json / 音频 / 曲绘一次就都进素材库
+/// （往后最多三十一层），另外带回每一项在选中目录下的相对目录，素材库照它建出真实的文件夹层级；
+/// 目录里的 `.pez` / `.zip` 解开成一层文件夹，不按压缩包文件出现。
+#[tauri::command]
+fn import_editor_media_dir(dir: String) -> Result<Vec<drafts::MediaInDir>, InvokeError> {
+    (|| Ok(drafts::media_import_in_dir(Path::new(&dir))?))().map_err(InvokeError::from_anyhow)
+}
+
+/// 读一个素材文件的原始字节（预览区把音频 / 曲绘塞进播放器，曲绘也用它出缩略图）。
+#[tauri::command]
+fn read_editor_media(path: String) -> Result<tauri::ipc::Response, InvokeError> {
+    (|| {
+        let bytes =
+            std::fs::read(&path).with_context(|| format!("读取素材失败：{path}"))?;
+        Ok(tauri::ipc::Response::new(bytes))
+    })()
+    .map_err(InvokeError::from_anyhow)
+}
+
+/// 解析一份歌词文件（`.srt` / `.lrc` / `.ass` / `.ssa` / `.vtt`）：一句一条，带回起止时间。
+///
+/// 编辑窗口拿到这些句子后一句一个片段地铺到一条特效轨上（每个片段是一个文字噪域），
+/// 所以这里只负责读时间与文字；`.lrc` 没有结束时间，由前端按下一句的起点补。
+#[tauri::command]
+fn parse_editor_lyrics(path: String) -> Result<Vec<lyrics::LyricLine>, InvokeError> {
+    (|| Ok(lyrics::parse(Path::new(&path))?))().map_err(InvokeError::from_anyhow)
+}
+
+/// 挑出已经不存在的素材路径（草稿只记路径，原文件被挪走或删掉时要能看出来）。
+#[tauri::command]
+fn missing_editor_media(paths: Vec<String>) -> Vec<String> {
+    paths
+        .into_iter()
+        .filter(|path| !Path::new(path).exists())
+        .collect()
+}
+
+/// 编辑窗口列表里的一张谱面：摊开后的目录 + 解析出来的谱面信息。
+#[derive(Serialize)]
+struct EditorChartEntry {
+    path: String,
+    info: ChartInfo,
+}
+
+/// 扫一遍编辑窗口的谱面目录，`<程序目录>/dpe/editor/charts` 下**每个子目录就是一张谱面**。
+///
+/// 列表以这个目录为准：重名目录（`名字` 与 `名字 (2)`）各自一张，不按曲名合并；
+/// 目录里多出来的（用户自己拷进去的、重新解包的）也照列，少了的由前端去掉卡片。
+/// 单个目录解析不了（不是谱面、文件被删了一半）只跳过它，不让整张列表失败。
+#[tauri::command]
+async fn list_editor_charts() -> Result<Vec<EditorChartEntry>, InvokeError> {
+    wrap_async(async move {
+        let dir = common::editor_charts_dir()?;
+        let mut paths = Vec::new();
+        for entry in std::fs::read_dir(&dir)
+            .with_context(|| format!("读取谱面列表文件夹失败：{}", dir.display()))?
+        {
+            let path = entry?.path();
+            if path.is_dir() {
+                paths.push(path);
+            }
+        }
+        // 目录名的顺序就是默认顺序（前端还会按自己的排序规则再排一次）
+        paths.sort();
+
+        let mut charts = Vec::with_capacity(paths.len());
+        for path in paths {
+            match load_editor_chart_info(&path).await {
+                Ok(info) => charts.push(EditorChartEntry {
+                    path: path.to_string_lossy().to_string(),
+                    info,
+                }),
+                Err(err) => warn!(
+                    "[编辑窗口] 跳过无法解析的谱面 {}：{}",
+                    path.display(),
+                    common::error_chain(&err)
+                ),
+            }
+        }
+        Ok(charts)
+    })
+    .await
+}
+
+/// 网页播放器要的谱面资源清单：谱面里的全部文件，相对路径用 `/` 分隔。
+///
+/// 谱面既可能是**目录**（摊开的一份），也可能是 `.pez` / `.zip`（草稿直接引用用户那份包），
+/// 两种都要能列：目录走递归，包就读 zip 的条目表。从解包缓存里摊出来的谱面包（素材库把压缩包
+/// 解开的那些）按**整包**列：谱面轨道只拿了包里的某个 json，播放器却还要包里的曲绘与配置。
+///
+/// 播放器（`DPS/dps/src/bin/wasm_player.rs` 编出来的 wasm）在浏览器里没有文件系统，谱面
+/// 资源由前端读成字节、塞进它的内存文件系统，所以要先把文件名列出来。
+#[tauri::command]
+async fn list_editor_chart_files(path: String) -> Result<Vec<String>, InvokeError> {
+    let root = PathBuf::from(&path);
+    let package = if root.is_dir() { Some(root.clone()) } else { editor_unpacked_root(&root) };
+    if let Some(package) = package {
+        return wrap_async(async move {
+            let mut files = Vec::new();
+            collect_editor_chart_files(&package, &package, &mut files)?;
+            files.sort();
+            Ok(files)
+        })
+        .await;
+    }
+    (|| {
+        let file = std::fs::File::open(&root)
+            .with_context(|| format!("打不开谱面包：{}", root.display()))?;
+        let mut archive = match zip::ZipArchive::new(file) {
+            Ok(archive) => archive,
+            // 散装谱面：只有一个 json / pec 文件，没有包可拆。
+            Err(_) => {
+                let name = root
+                    .file_name()
+                    .map(|it| it.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if name.is_empty() {
+                    bail!("{} 不是合法的谱面包", root.display());
+                }
+                return Ok(vec![name]);
+            }
+        };
+        let mut files = Vec::with_capacity(archive.len());
+        for index in 0..archive.len() {
+            let entry = archive.by_index(index)?;
+            if entry.is_dir() {
+                continue;
+            }
+            files.push(entry.name().replace('\\', "/"));
+        }
+        files.sort();
+        Ok(files)
+    })()
+    .map_err(InvokeError::from_anyhow)
+}
+
+/// 谱面文件是不是从解包缓存里摊出来的：是就返回那个包解出来的根目录。
+///
+/// 压缩包解开后谱面轨道拿到的只是包里的某个 json，播放器却要整包（曲绘、`info.txt` 这些），
+/// 所以按缓存目录的第一段找回包的根。
+fn editor_unpacked_root(path: &Path) -> Option<PathBuf> {
+    let cache = common::editor_unpacked_dir().ok()?;
+    let rel = path.strip_prefix(&cache).ok()?;
+    let root = cache.join(rel.components().next()?);
+    root.is_dir().then_some(root)
+}
+
+/// 把 `/` 分隔的条目名拼到目录上；空段、`.`、`..` 一律拒绝（不许跳出谱面包）。
+fn join_entry(dir: &Path, name: &str) -> Result<PathBuf> {
+    let mut full = dir.to_path_buf();
+    for seg in name.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            bail!("非法的谱面文件名：{name}");
+        }
+        full.push(seg);
+    }
+    Ok(full)
+}
+
+/// 递归收集谱面目录里的文件（相对路径用 `/`），读不了的子项跳过。
+fn collect_editor_chart_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
+    for entry in
+        std::fs::read_dir(dir).with_context(|| format!("读取谱面目录失败：{}", dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_editor_chart_files(root, &path, out)?;
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    Ok(())
+}
+
+/// 读谱面里的一个文件，按原始字节回给前端（网页播放器把它们塞进 wasm 内存文件系统）。
+///
+/// 目录与 `.pez` / `.zip` 都认：目录按相对路径拼，包按 zip 条目名取；
+/// 散装谱面（单个 `.json`）的条目名就是文件名本身，解包缓存里摊出来的则相对包的根。
+#[tauri::command]
+fn read_editor_chart_file(path: String, name: String) -> Result<tauri::ipc::Response, InvokeError> {
+    (|| {
+        let root = PathBuf::from(&path);
+        if !root.is_dir() {
+            // 解包缓存里的谱面包：条目名相对包根，谱面本身可能就在包里的子目录下
+            if let Some(package) = editor_unpacked_root(&root) {
+                let full = join_entry(&package, &name)?;
+                let bytes = std::fs::read(&full)
+                    .with_context(|| format!("读取谱面文件失败：{}", full.display()))?;
+                return Ok(tauri::ipc::Response::new(bytes));
+            }
+            let file = std::fs::File::open(&root)
+                .with_context(|| format!("打不开谱面包：{}", root.display()))?;
+            let mut archive = match zip::ZipArchive::new(file) {
+                Ok(archive) => archive,
+                // 散装谱面只有一个文件，条目名就是文件名本身。
+                Err(_) => {
+                    let single = root
+                        .file_name()
+                        .map(|it| it.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    if single != name {
+                        bail!("{} 里没有 {name}", root.display());
+                    }
+                    let bytes = std::fs::read(&root)
+                        .with_context(|| format!("读取谱面文件失败：{}", root.display()))?;
+                    return Ok(tauri::ipc::Response::new(bytes));
+                }
+            };
+            let mut entry = archive
+                .by_name(&name)
+                .with_context(|| format!("谱面包里没有 {name}"))?;
+            let mut bytes = Vec::with_capacity(entry.size() as usize);
+            std::io::copy(&mut entry, &mut bytes)
+                .with_context(|| format!("读取谱面包条目失败：{name}"))?;
+            return Ok(tauri::ipc::Response::new(bytes));
+        }
+
+        let full = join_entry(&root, &name)?;
+        let bytes = std::fs::read(&full)
+            .with_context(|| format!("读取谱面文件失败：{}", full.display()))?;
+        Ok(tauri::ipc::Response::new(bytes))
+    })()
+    .map_err(InvokeError::from_anyhow)
+}
+
+/// 导出包里塞的空谱面：谱面轨道空着也得有一张，播放器没有谱面起不来。
+///
+/// 与预览里塞的那张一致：PGR 格式，一条判定线，没有任何音符。
+const EMPTY_EDITOR_CHART: &str = r#"{"formatVersion":3,"offset":0,"judgeLineList":[{"bpm":120,"speedEvents":[],"notesAbove":[],"notesBelow":[],"judgeLineMoveEvents":[],"judgeLineRotateEvents":[],"judgeLineDisappearEvents":[]}]}"#;
+
+/// 导出包里一个条目的来源：磁盘上的文件按路径现读，内存里生成的（`info.txt`、空谱面）直接给字节。
+enum ExportEntry {
+    File(PathBuf),
+    Bytes(Vec<u8>),
+}
+
+/// 把草稿导出成 `<dpe>/editor/output/<曲名>_<草稿名>.pez`，返回文件的绝对路径。
+///
+/// 条件是**放了音乐 + 写了曲名**：播放器没有音乐就起不来（引擎的谱面长度取音乐长度），
+/// 没有曲名的包在任何列表里都只能显示成文件名。谱面、曲绘都可以空着 —— 谱面空着就塞一张
+/// 空谱面，曲绘空着就黑屏。
+///
+/// 包里的内容就是「谱面包 + 音乐 + 曲绘 + 一份 `info.txt`」：谱面包按整包带上（目录递归、
+/// 压缩包读条目、解包缓存里摊出来的按包根找回整包），音乐与曲绘按原文件名铺在根上，
+/// `info.txt` 最后写，盖掉包里自带的那份。
+///
+/// `block_areas` 是编辑器里特效轨铺出来的噪域方块（谱面顶层 `blockAreaList` 的原生条目）：
+/// 引擎只认谱面里的噪域，别的入口都没有，所以在这一步并进谱面字节。只动 `.json` 谱面，
+/// `.pec` 没有噪域这个字段，原样带出去。
+#[tauri::command]
+fn export_editor_draft(
+    draft: drafts::EditorDraft,
+    block_areas: Option<serde_json::Value>,
+) -> Result<String, InvokeError> {
+    (|| {
+        let title = draft.info.name.trim();
+        if title.is_empty() {
+            bail!("还没有写曲名，导出不了");
+        }
+        let music = draft.music.as_ref().context("还没有放音乐，导出不了")?;
+        let music_path = PathBuf::from(&music.path);
+        if !music_path.is_file() {
+            bail!("音乐文件不在了：{}", music_path.display());
+        }
+        let music_name = file_name_of(&music_path)?;
+
+        let mut entries: Vec<(String, ExportEntry)> = Vec::new();
+        // 谱面包：条目名相对包根
+        if let Some(chart) = draft.chart.as_ref() {
+            let chart_path = PathBuf::from(&chart.path);
+            let package = if chart_path.is_dir() {
+                Some(chart_path.clone())
+            } else {
+                editor_unpacked_root(&chart_path)
+            };
+            match package {
+                Some(root) => {
+                    let mut files = Vec::new();
+                    collect_editor_chart_files(&root, &root, &mut files)?;
+                    for name in files {
+                        let source = join_entry(&root, &name)?;
+                        push_export_entry(&mut entries, name, ExportEntry::File(source));
+                    }
+                }
+                None if chart_path.is_file() => {
+                    match std::fs::File::open(&chart_path).map(zip::ZipArchive::new) {
+                        // 还没解开过的 `.pez` / `.zip`：条目整份读进内存，谱面包大多只有几 MB
+                        Ok(Ok(mut archive)) => {
+                            for index in 0..archive.len() {
+                                let mut entry = archive.by_index(index)?;
+                                if entry.is_dir() {
+                                    continue;
+                                }
+                                let name = entry.name().replace('\\', "/");
+                                let mut bytes = Vec::with_capacity(entry.size() as usize);
+                                std::io::copy(&mut entry, &mut bytes)
+                                    .with_context(|| format!("读取谱面包条目失败：{name}"))?;
+                                push_export_entry(&mut entries, name, ExportEntry::Bytes(bytes));
+                            }
+                        }
+                        // 散装谱面（单个 json / pec）：条目名就是文件名本身
+                        _ => {
+                            push_export_entry(
+                                &mut entries,
+                                file_name_of(&chart_path)?,
+                                ExportEntry::File(chart_path.clone()),
+                            );
+                        }
+                    }
+                }
+                // 谱面文件已经不在了：当作没放谱面
+                None => {}
+            }
+        }
+
+        // 谱面轨道上挂着的那份，包里没有就按包里的第一个谱面找
+        let wanted = draft
+            .chart
+            .as_ref()
+            .map(|it| PathBuf::from(&it.path))
+            .and_then(|it| it.file_name().map(|it| it.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let chart_name = entries
+            .iter()
+            .map(|(name, _)| name.clone())
+            .find(|name| !wanted.is_empty() && (*name == wanted || name.ends_with(&format!("/{wanted}"))))
+            .or_else(|| {
+                entries
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .find(|name| is_editor_chart_name(name))
+            });
+        let chart_name = match chart_name {
+            Some(name) => name,
+            None => {
+                push_export_entry(
+                    &mut entries,
+                    "editor-empty.json".to_owned(),
+                    ExportEntry::Bytes(EMPTY_EDITOR_CHART.as_bytes().to_vec()),
+                );
+                "editor-empty.json".to_owned()
+            }
+        };
+
+        // 特效轨铺出来的噪域并进谱面字节：引擎没有别的入口能加噪域（见 `inject_block_areas`）。
+        // 材质跟着每条噪域走（条目里的 `material`），不用再往包里塞渲染配置。
+        if let Some(areas) = block_areas.as_ref().and_then(|it| it.as_array()) {
+            if !areas.is_empty() {
+                inject_block_areas(&mut entries, &chart_name, areas)?;
+            }
+        }
+
+        // 音乐、曲绘铺在包根上，按原文件名
+        push_export_entry(&mut entries, music_name.clone(), ExportEntry::File(music_path));
+        let mut cover_name = None;
+        if let Some(cover) = draft.cover.as_ref() {
+            let cover_path = PathBuf::from(&cover.path);
+            if cover_path.is_file() {
+                let name = file_name_of(&cover_path)?;
+                push_export_entry(&mut entries, name.clone(), ExportEntry::File(cover_path));
+                cover_name = Some(name);
+            }
+        }
+
+        // `info.txt` 最后写，盖掉包里自带的那份
+        let mut info = String::from("#\n");
+        info.push_str(&format!("Name: {title}\n"));
+        for (key, value) in [
+            ("Level", draft.info.difficulty.trim()),
+            ("Charter", draft.info.charter.trim()),
+            ("Composer", draft.info.composer.trim()),
+        ] {
+            if !value.is_empty() {
+                info.push_str(&format!("{key}: {value}\n"));
+            }
+        }
+        info.push_str(&format!("Chart: {chart_name}\nMusic: {music_name}\n"));
+        if let Some(cover) = cover_name.as_ref() {
+            info.push_str(&format!("Image: {cover}\n"));
+        }
+        push_export_entry(
+            &mut entries,
+            "info.txt".to_owned(),
+            ExportEntry::Bytes(info.into_bytes()),
+        );
+
+        let draft_name = match draft.name.trim() {
+            "" => "未命名草稿".to_owned(),
+            name => common::safe_file_name(name),
+        };
+        let output = common::editor_output_dir()?
+            .join(format!("{}_{draft_name}.pez", common::safe_file_name(title)));
+
+        let mut pack = common::ZipPack::create(&output, 9)?;
+        let mut buffer = vec![0u8; 1 << 20];
+        for (name, entry) in entries {
+            match entry {
+                ExportEntry::Bytes(bytes) => pack.bytes(&name, &bytes)?,
+                ExportEntry::File(path) => {
+                    let mut source = std::fs::File::open(&path)
+                        .with_context(|| format!("读取文件失败：{}", path.display()))?;
+                    pack.entry(&name, |out| {
+                        loop {
+                            let read = std::io::Read::read(&mut source, &mut buffer)?;
+                            if read == 0 {
+                                return Ok(());
+                            }
+                            std::io::Write::write_all(out, &buffer[..read])?;                        }
+                    })?;
+                }
+            }
+        }
+        pack.finish()?;
+        Ok(output.to_string_lossy().into_owned())
+    })()
+    .map_err(InvokeError::from_anyhow)
+}
+
+/// 导出包里的条目名：重名时后写的盖掉先写的（`info.txt`、音乐、曲绘要压过包里那份）。
+fn push_export_entry(entries: &mut Vec<(String, ExportEntry)>, name: String, entry: ExportEntry) {
+    match entries.iter_mut().find(|(it, _)| *it == name) {
+        Some(slot) => slot.1 = entry,
+        None => entries.push((name, entry)),
+    }
+}
+
+/// 把噪域方块追加到导出谱面的顶层 `blockAreaList`（PGR 与 RPE 都读这个字段）。
+///
+/// 谱面本来就有噪域时接在它后面：编辑器加的特效叠在谱面自带的上面，跟预览里看到的一致。
+/// `.pec` 没有噪域字段、读不动的谱面也不算错 —— 这两种情况原样带出去，别把用户的谱面改坏。
+fn inject_block_areas(
+    entries: &mut Vec<(String, ExportEntry)>,
+    chart_name: &str,
+    areas: &[serde_json::Value],
+) -> Result<()> {
+    if !chart_name.to_ascii_lowercase().ends_with(".json") {
+        return Ok(());
+    }
+    let Some(slot) = entries.iter_mut().find(|(name, _)| name == chart_name) else {
+        return Ok(());
+    };
+    let bytes = match &slot.1 {
+        ExportEntry::Bytes(bytes) => bytes.clone(),
+        ExportEntry::File(path) => {
+            std::fs::read(path).with_context(|| format!("读取谱面文件失败：{}", path.display()))?
+        }
+    };
+    let Ok(mut chart) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(());
+    };
+    let Some(object) = chart.as_object_mut() else {
+        return Ok(());
+    };
+    let list = object
+        .entry("blockAreaList")
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    match list.as_array_mut() {
+        Some(list) => list.extend(areas.iter().cloned()),
+        // 手改过的谱面把 `blockAreaList` 写成了别的东西：整份换成编辑器算出来的那些
+        None => *list = serde_json::Value::Array(areas.to_vec()),
+    }
+    slot.1 = ExportEntry::Bytes(
+        serde_json::to_vec(&chart).context("把噪域写进谱面失败")?,
+    );
+    Ok(())
+}
+
+/// 文件名的文本形式；没有文件名（路径以 `..` 结尾之类）就是出错。
+fn file_name_of(path: &Path) -> Result<String> {
+    path.file_name()
+        .map(|it| it.to_string_lossy().into_owned())
+        .filter(|it| !it.is_empty())
+        .with_context(|| format!("文件没有文件名：{}", path.display()))
+}
+
+/// 条目名是不是谱面文件（与 [`drafts::classify`] 同一个口径：`json` / `pec`）。
+fn is_editor_chart_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .map(|it| {
+            let extension = it.to_string_lossy().to_ascii_lowercase();
+            extension == "json" || extension == "pec"
+        })
+        .unwrap_or(false)
+}
+
+/// 读一张摊开后的谱面的信息（与 `parse_chart` 同一条路，只是不经过命令层）。
+async fn load_editor_chart_info(path: &Path) -> Result<ChartInfo> {
+    let mut fs: Box<dyn FileSystem + Send + Sync + 'static> = fs::fs_from_file(path)
+        .with_context(|| mtl!("read-chart-failed", "path" => path.display().to_string()))?;
+    fs::load_info(fs.deref_mut())
+        .await
+        .with_context(|| mtl!("load-info-failed", "path" => path.display().to_string()))
 }
 
 /// DPE「生成谱面」：复制源 `.pez`，把谱面修改写进它的 `config.toml`，落到
@@ -2189,6 +3474,62 @@ mod tests {
         // 谱面自带的括号说明（内容对不上修改链）不裁。
         assert_eq!(strip_old_marker("Song (Live)", &mods), "Song (Live)");
         assert_eq!(strip_old_marker("Song", &mods), "Song");
+    }
+
+    /// 导出把三条轨道上的东西和一个 `info.txt` 都装进一个 `.pez`：
+    /// 谱面按原文件名、音乐与曲绘铺在根上，`info.txt` 写曲名与三条引用。
+    #[test]
+    fn export_packs_tracks_and_info_txt() {
+        let dir = std::env::temp_dir().join(format!("dpr-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let chart = dir.join("chart.json");
+        let music = dir.join("song.mp3");
+        let cover = dir.join("cover.png");
+        std::fs::write(&chart, EMPTY_EDITOR_CHART).unwrap();
+        std::fs::write(&music, b"fake audio").unwrap();
+        std::fs::write(&cover, b"fake image").unwrap();
+
+        let draft = drafts::EditorDraft {
+            info: drafts::DraftInfo {
+                name: "测试曲".to_owned(),
+                difficulty: "IN Lv.15".to_owned(),
+                ..Default::default()
+            },
+            chart: Some(drafts::media_from_path(&chart).unwrap()),
+            music: Some(drafts::media_from_path(&music).unwrap()),
+            cover: Some(drafts::media_from_path(&cover).unwrap()),
+            ..Default::default()
+        };
+        let saved = export_editor_draft(draft.clone(), None).expect("导出应当成功");
+        assert!(saved.ends_with("测试曲_未命名草稿.pez"), "文件名：{saved}");
+
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&saved).unwrap()).unwrap();
+        let mut names = (0..archive.len())
+            .map(|index| archive.by_index(index).unwrap().name().to_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, vec!["chart.json", "cover.png", "info.txt", "song.mp3"]);
+
+        let mut info = String::new();
+        std::io::Read::read_to_string(&mut archive.by_name("info.txt").unwrap(), &mut info).unwrap();
+        assert!(info.starts_with("#\n"), "info.txt：{info}");
+        assert!(info.contains("Name: 测试曲\n"));
+        assert!(info.contains("Level: IN Lv.15\n"));
+        assert!(info.contains("Chart: chart.json\n"));
+        assert!(info.contains("Music: song.mp3\n"));
+        assert!(info.contains("Image: cover.png\n"));
+
+        // 没有曲名 / 没有音乐都不许导出
+        let mut no_title = draft.clone();
+        no_title.info.name = "  ".to_owned();
+        assert!(export_editor_draft(no_title, None).is_err());
+        let mut no_music = draft;
+        no_music.music = None;
+        assert!(export_editor_draft(no_music, None).is_err());
+
+        let _ = std::fs::remove_file(&saved);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -2468,6 +3809,22 @@ fn check_ffmpeg() -> Result<bool, InvokeError> {
 #[tauri::command]
 fn get_ffmpeg_path() -> Result<Option<String>, InvokeError> {
     (|| Ok(render::find_ffmpeg_dir()?))().map_err(InvokeError::from_anyhow)
+}
+
+/// 启动时自动下载 FFmpeg，成功后返回 ffmpeg 的完整路径。
+///
+/// 进度走 `ffmpeg-download` 事件（见 `ffmpeg_download::Progress`），前端弹窗照着画进度条。
+#[tauri::command]
+async fn download_ffmpeg(app: tauri::AppHandle) -> Result<String, InvokeError> {
+    ffmpeg_download::download_ffmpeg(&app)
+        .await
+        .map_err(InvokeError::from_anyhow)
+}
+
+/// 取消正在进行的自动下载（弹窗上的「取消」）。只置一个开关，下载循环自己收尾。
+#[tauri::command]
+fn cancel_ffmpeg_download() {
+    ffmpeg_download::cancel_download();
 }
 
 #[tauri::command]

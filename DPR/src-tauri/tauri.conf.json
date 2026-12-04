@@ -3,7 +3,7 @@
   "mainBinaryName": "DPRecorder",
   "identifier": "com.daogemm.dpr",
   "build": {
-    "beforeBuildCommand": "pnpm build",
+    "beforeBuildCommand": "node scripts/build-before-tauri.mjs",
     "beforeDevCommand": "pnpm dev",
     "frontendDist": "../dist",
     "devUrl": "http://localhost:5173"
@@ -63,8 +63,10 @@
     "windows": [
       {
         "fullscreen": false,
-        "width": 1920,
-        "height": 1080,
+        "width": 1280,
+        "height": 720,
+        "minWidth": 640,
+        "minHeight": 360,
         "resizable": true,
         "title": "DPRecorder",
         "dragDropEnabled": true,
@@ -83,8 +85,8 @@
         },
         "enable": true
       },
-      "csp": "default-src 'self'; img-src 'self' asset: https://asset.localhost; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; img-src 'self' asset: https://asset.localhost blob:; media-src 'self' asset: https://asset.localhost blob:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
     }
   },
-  "version": "3.17.0"
+  "version": "3.18.0"
 }

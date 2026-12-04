@@ -2,6 +2,7 @@ use super::{Anim, Resource, Tweenable};
 use crate::ext::{get_viewport, screen_aspect};
 use anyhow::{anyhow, bail, Result};
 use macroquad::prelude::*;
+use macroquad::texture::RenderTarget;
 use miniquad::UniformType;
 use once_cell::sync::Lazy;
 use phf::phf_map;
@@ -66,6 +67,14 @@ impl UniformValue for Vec2 {
     const UNIFORM_TYPE: UniformType = UniformType::Float2;
 }
 
+impl UniformValue for Vec3 {
+    const UNIFORM_TYPE: UniformType = UniformType::Float3;
+}
+
+impl UniformValue for i32 {
+    const UNIFORM_TYPE: UniformType = UniformType::Int1;
+}
+
 impl UniformValue for Color {
     const UNIFORM_TYPE: UniformType = UniformType::Float4;
 }
@@ -102,6 +111,48 @@ impl<T: UniformValue + Tweenable> Uniform for (String, Anim<T>) {
     }
 }
 
+/// 布尔参数单独实现：GLSL 的 `bool` uniform 在 GL 里按整数上传，
+/// 而 `bool` 本身只有一个字节，走不了按字节大小匹配的通用分支。
+impl Uniform for (String, Anim<bool>) {
+    fn uniform_pair(&self) -> (String, UniformType) {
+        (self.0.clone(), UniformType::Int1)
+    }
+
+    fn set_time(&mut self, t: f64) {
+        self.1.set_time(t);
+    }
+
+    fn apply(&self, material: &Material) {
+        material.set_uniform(&self.0, i32::from(self.1.now()));
+    }
+}
+
+/// 着色器源码里写的布尔默认值（`uniform bool x; // %true%`），同样是按整数上传。
+impl Uniform for (String, bool) {
+    fn uniform_pair(&self) -> (String, UniformType) {
+        (self.0.clone(), UniformType::Int1)
+    }
+
+    fn set_time(&mut self, _t: f64) {}
+
+    fn apply(&self, material: &Material) {
+        material.set_uniform(&self.0, i32::from(self.1));
+    }
+}
+
+pub(super) struct EffectInput {
+    size: (i32, i32),
+    target: RenderTarget,
+    output: RenderTarget,
+}
+
+impl Drop for EffectInput {
+    fn drop(&mut self) {
+        self.target.delete();
+        self.output.delete();
+    }
+}
+
 pub struct Effect {
     time_range: Range<f64>,
     t: f64,
@@ -109,6 +160,7 @@ pub struct Effect {
     defaults: Vec<Box<dyn Uniform>>,
     uniforms: Vec<Box<dyn Uniform>>,
     pub global: bool,
+    pub(crate) chart_only: bool,
 }
 
 impl Effect {
@@ -121,28 +173,48 @@ impl Effect {
     }
 
     pub fn new(time_range: Range<f64>, shader: &str, uniforms: Vec<Box<dyn Uniform>>, global: bool) -> Result<Self> {
-        static DEF_REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(r"uniform\s+(\w+)\s+(\w+);\s+//\s+%([^%]+)%").unwrap());
+        // 默认值写在声明行的注释里（`uniform vec2 x; // %0.1, 0.2%`）。rpe-next 的谱面自带
+        // 着色器允许类型前加 precision 限定符、`;` 与 `%` 之间还有别的注释内容，这两种写法
+        // 都要认；认不出的类型（`mat4` 之类）直接跳过，不能让整张谱面加载失败。
+        static DEF_REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(r"uniform\s+(?:(?:lowp|mediump|highp)\s+)?(\w+)\s+(\w+)\s*;[^\r\n]*?%([^%\r\n]+)%").unwrap());
         let defaults = DEF_REGEX
             .captures_iter(shader)
-            .map(|caps| -> Result<Box<dyn Uniform>> {
+            .filter_map(|caps| -> Option<Result<Box<dyn Uniform>>> {
                 let type_name = caps.get(1).unwrap().as_str();
+                if !matches!(type_name, "float" | "int" | "bool" | "vec2" | "vec3" | "vec4") {
+                    return None;
+                }
                 let name = caps.get(2).unwrap().as_str().to_owned();
                 let value = caps.get(3).unwrap().as_str();
-                Ok(match type_name {
-                    "float" => Box::new((name, value.parse::<f32>()?)),
-                    "vec2" => Box::new((name, {
-                        let (x, y) = value.split_once(',').ok_or_else(|| anyhow!("Expected x,y"))?;
-                        vec2(x.trim().parse()?, y.trim().parse()?)
-                    })),
-                    "vec4" => Box::new((name, {
-                        let values: Vec<_> = value.split(',').map(|it| it.trim()).collect();
-                        if values.len() != 4 {
-                            bail!("Expected r,g,b,a");
-                        }
-                        Color::new(values[0].parse()?, values[1].parse()?, values[2].parse()?, values[3].parse()?)
-                    })),
-                    _ => bail!("Unknown type: {type_name}"),
-                })
+                Some(
+                    (|| -> Result<Box<dyn Uniform>> {
+                        let numbers = || -> Result<Vec<f32>> { value.split(',').map(|it| Ok(it.trim().parse::<f32>()?)).collect() };
+                        Ok(match type_name {
+                            "float" => Box::new((name, value.trim().parse::<f32>()?)),
+                            "int" => Box::new((name, value.trim().parse::<i32>()?)),
+                            "bool" => Box::new((name, matches!(value.trim(), "true" | "1" | "1.0"))),
+                            "vec2" => {
+                                let (x, y) = value.split_once(',').ok_or_else(|| anyhow!("Expected x,y"))?;
+                                Box::new((name, vec2(x.trim().parse()?, y.trim().parse()?)))
+                            }
+                            "vec3" => {
+                                let values = numbers()?;
+                                if values.len() != 3 {
+                                    bail!("Expected x,y,z");
+                                }
+                                Box::new((name, vec3(values[0], values[1], values[2])))
+                            }
+                            "vec4" => {
+                                let values = numbers()?;
+                                if values.len() != 4 {
+                                    bail!("Expected r,g,b,a");
+                                }
+                                Box::new((name, Color::new(values[0], values[1], values[2], values[3])))
+                            }
+                            _ => unreachable!(),
+                        })
+                    })(),
+                )
             })
             .collect::<Result<Vec<Box<dyn Uniform>>>>()?;
         let mut ocurred_uniforms = HashSet::new();
@@ -158,6 +230,7 @@ impl Effect {
         add_uniform(("time".to_owned(), UniformType::Float1));
         add_uniform(("screenSize".to_owned(), UniformType::Float2));
         add_uniform(("UVScale".to_owned(), UniformType::Float2));
+        add_uniform(("ChartInputUV".to_owned(), UniformType::Float4));
         for u in &uniforms {
             add_uniform(u.uniform_pair());
         }
@@ -176,6 +249,7 @@ impl Effect {
             )?,
             uniforms,
             global,
+            chart_only: false,
         })
     }
 
@@ -189,8 +263,12 @@ impl Effect {
         }
     }
 
-    pub fn render(&self, res: &mut Resource) {
-        if !self.time_range.contains(&self.t) {
+    pub(crate) fn is_active(&self) -> bool {
+        self.time_range.contains(&self.t)
+    }
+
+    pub fn render(&self, res: &mut Resource, chart_rect: (i32, i32, i32, i32)) {
+        if !self.is_active() {
             return;
         }
         let mut gl = unsafe { get_internal_gl() };
@@ -203,21 +281,104 @@ impl Effect {
             uniform.apply(&self.material);
         }
         self.material.set_uniform("time", self.t as f32);
-        let target = res.chart_target.as_mut().unwrap();
+        // 拖影下不建 `chart_target`（谱面走 `keep_target` 那张累积缓冲）。
+        // 这套演出 shader 靠 `swap()` 拿「上一帧」的画面当输入，而累积缓冲的乒乓
+        // 留给整帧的残影用；在它上面 swap 会把本帧已经画好的内容换成上一帧，
+        // 所以拖影下这套演出直接跳过。
+        let Some(target) = res.chart_target.as_mut() else {
+            return;
+        };
+        let (width, height) = target.dim();
+        let (x, y, w, h) = chart_rect;
+        let x0 = x.clamp(0, width as i32);
+        let y0 = y.clamp(0, height as i32);
+        let x1 = (x + w).clamp(x0, width as i32);
+        let y1 = (y + h).clamp(y0, height as i32);
+        let clip = (res.config.effect_chart_input && self.chart_only && !cfg!(target_arch = "wasm32")
+            && (x0, y0, x1, y1) != (0, 0, width as i32, height as i32))
+            .then_some((x0, height as i32 - y1, x1 - x0, y1 - y0));
+        if clip.is_some_and(|(_, _, w, h)| w == 0 || h == 0) {
+            return;
+        }
         target.swap();
-        let tex = target.old().texture;
+        let mut tex = target.old().texture;
+        let full_output = target.output();
+        let mut output = full_output;
+        gl.quad_gl.render_pass(Some(full_output.render_pass));
+        let vp = get_viewport();
+        let saved_viewport = gl.quad_gl.get_viewport();
+        if let Some((_, _, w, h)) = clip {
+            let source = super::internal_id(target.old());
+            let destination = super::internal_id(full_output);
+            let size = (w, h);
+            if res.effect_input.as_ref().is_none_or(|input| input.size != size) {
+                res.effect_input = Some(EffectInput {
+                    size,
+                    target: render_target(w as u32, h as u32),
+                    output: render_target(w as u32, h as u32),
+                });
+            }
+            let input = res.effect_input.as_ref().unwrap();
+            tex = input.target.texture;
+            output = input.output;
+            let input_fbo = super::internal_id(input.target);
+            let output_fbo = super::internal_id(output);
+            // Preserve the full frame and initialize the local output for blending.
+            let copied = unsafe {
+                use miniquad::gl::*;
+                glDisable(GL_SCISSOR_TEST);
+                let result = super::copy_fbo(source, destination, target.dim())
+                    && super::render::copy_fbo_region(source, input_fbo, (x0, y0), (0, 0), size)
+                    && super::copy_fbo(input_fbo, output_fbo, (w as u32, h as u32));
+                glEnable(GL_SCISSOR_TEST);
+                result
+            };
+            if !copied {
+                target.swap();
+                gl.quad_gl.render_pass(Some(target.output().render_pass));
+                return;
+            }
+            gl.quad_gl.viewport(None);
+        }
         self.material.set_texture("screenTexture", tex);
         let screen_dim = vec2(tex.width(), tex.height());
         self.material.set_uniform("screenSize", screen_dim);
-        gl.quad_gl.render_pass(Some(target.output().render_pass));
+        gl.quad_gl.render_pass(Some(output.render_pass));
 
-        let vp = get_viewport();
         self.material.set_uniform("UVScale", vec2(vp.2 as _, vp.3 as _) / screen_dim);
+        // The viewport and the copied rectangle both use framebuffer coordinates.
+        // Map viewport-relative coordinates to the cropped texture's pixel grid.
+        let chart_uv = clip.map_or(Vec4::ZERO, |(_, _, w, h)| {
+            vec4(
+                (vp.0 - x0) as f32 / w as f32,
+                (vp.1 - y0) as f32 / h as f32,
+                vp.2 as f32 / w as f32,
+                vp.3 as f32 / h as f32,
+            )
+        });
+        self.material.set_uniform("ChartInputUV", chart_uv);
 
         gl_use_material(self.material);
         let top = 1. / if self.global { screen_aspect() } else { res.aspect_ratio };
         draw_rectangle(-1., -top, 2., top * 2., WHITE);
         gl_use_default_material();
+        if let Some((_, _, w, h)) = clip {
+            gl.flush();
+            gl.quad_gl.viewport(saved_viewport);
+            let copied = unsafe {
+                use miniquad::gl::*;
+                glDisable(GL_SCISSOR_TEST);
+                let result = super::render::copy_fbo_region(
+                    super::internal_id(output), super::internal_id(full_output), (0, 0), (x0, y0), (w, h),
+                );
+                glEnable(GL_SCISSOR_TEST);
+                result
+            };
+            if !copied {
+                target.swap();
+            }
+            gl.quad_gl.render_pass(Some(target.output().render_pass));
+        }
     }
 }
 
@@ -237,8 +398,15 @@ varying vec2 uv;
 uniform mat4 Model;
 uniform mat4 Projection;
 uniform vec2 UVScale;
+uniform vec4 ChartInputUV;
 
 void main() {
     gl_Position = Projection * Model * vec4(position, 1);
-    uv = (texcoord - vec2(0.5)) * UVScale + vec2(0.5);
+    if (ChartInputUV.z > 0.0) {
+        vec2 viewportUV = gl_Position.xy / gl_Position.w * 0.5 + vec2(0.5);
+        uv = ChartInputUV.xy + viewportUV * ChartInputUV.zw;
+        gl_Position.xy = (uv * 2.0 - vec2(1.0)) * gl_Position.w;
+    } else {
+        uv = (texcoord - vec2(0.5)) * UVScale + vec2(0.5);
+    }
 }"#;

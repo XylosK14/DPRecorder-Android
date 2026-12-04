@@ -141,6 +141,8 @@ fn write_saved_tasks(saved: &[SavedTask]) -> Result<()> {
             }
         }
     }
+    // 任务快照里的配置与预设同一套浮点口径：最多三位小数
+    crate::common::round_floats_json(&mut tasks);
     std::fs::write(file, serde_json::to_string_pretty(&tasks)?)?;
     Ok(())
 }
@@ -258,6 +260,7 @@ pub fn generate_filename(info: &ChartInfo, config: &RenderConfig, source: Option
             "judge_offset" => config.judge_offset.to_string(),
             "render_line" => config.render_line.to_string(),
             "render_line_extra" => config.render_line_extra.to_string(),
+            "hide_notes_on_negative_line_alpha" => config.hide_notes_on_negative_line_alpha.to_string(),
             "render_note" => config.render_note.to_string(),
             "render_double_hint" => config.render_double_hint.to_string(),
             "render_ui_pause" => config.render_ui_pause.to_string(),
@@ -267,6 +270,7 @@ pub fn generate_filename(info: &ChartInfo, config: &RenderConfig, source: Option
             "render_ui_score" => config.render_ui_score.to_string(),
             "render_ui_combo" => config.render_ui_combo.to_string(),
             "render_ui_bar" => config.render_ui_bar.to_string(),
+            "render_ui_milthm" => config.render_ui_milthm.to_string(),
             "render_bg" => config.render_bg.to_string(),
             "render_bg_dim" => config.render_bg_dim.to_string(),
             "render_extra" => config.render_extra.to_string(),

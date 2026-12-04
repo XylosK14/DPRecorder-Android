@@ -3,6 +3,8 @@ use std::fmt;
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
 
+// 只有 `play` 构建里才有 `health_mode` 这个字段（见下面的 `Config`）。
+#[cfg(feature = "play")]
 use crate::health::HealthConfig;
 
 bitflags! {
@@ -42,6 +44,36 @@ impl fmt::Display for ChallengeModeColor {
     }
 }
 
+/// 颜色默认值：代码里按十六进制写（`hex_color("#E61A1A")`），字段本身仍是 0~1 的三分量数组。
+///
+/// 编译期就换算好，运行时与原来直接写 `[0.9, 0.1, 0.1]` 完全一样；写 HEX 是因为界面
+/// 与配置文件里颜色都以 `#RRGGBB` 出现，对颜色只能靠读数字猜。
+pub const fn hex_color(hex: &str) -> [f32; 3] {
+    let bytes = hex.as_bytes();
+    let mut rgb = [0u8; 3];
+    let mut index = 0;
+    let mut cursor = if !bytes.is_empty() && bytes[0] == b'#' { 1 } else { 0 };
+    while index < 3 && cursor + 1 < bytes.len() {
+        rgb[index] = hex_nibble(bytes[cursor]) * 16 + hex_nibble(bytes[cursor + 1]);
+        index += 1;
+        cursor += 2;
+    }
+    [
+        rgb[0] as f32 / 255.0,
+        rgb[1] as f32 / 255.0,
+        rgb[2] as f32 / 255.0,
+    ]
+}
+
+const fn hex_nibble(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        b'A'..=b'F' => byte - b'A' + 10,
+        _ => 0,
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 #[serde(rename_all = "camelCase")]
@@ -63,7 +95,33 @@ pub struct Config {
     pub chart_debug_note: f32,
     /// 按键调试文本里显示哪些项：逗号分隔的名单，取值见 `core::note::debug_note_text`。
     pub chart_debug_note_fields: String,
+    /// 「界面调试」：在界面上叠一行调试文本（目前只有「按键数量」）。
+    pub chart_debug_ui: bool,
+    /// 界面调试文本的中心锚点：X 以画面半宽为单位、Y 以画面半高为单位，0 为画面中心，1 为边缘，Y 向上为正。
+    pub chart_debug_ui_anchor_x: f32,
+    pub chart_debug_ui_anchor_y: f32,
+    /// 界面调试文本的字号，与 `Ui::text` 的 size 同单位（1 约等于画面半高）。
+    pub chart_debug_ui_size: f32,
+    /// 界面调试文本的不透明度，0~1。
+    pub chart_debug_ui_alpha: f32,
+    /// 「按键数量」总开关：`Note: 已判定 / 总数` 那一段。
+    pub chart_debug_ui_note_count: bool,
+    /// 「按键数量」里各键型的分类计数，拼在 `Note` 那段后面的括号里，顺序 TAP / HOLD / FLICK / DRAG。
+    pub chart_debug_ui_tap: bool,
+    pub chart_debug_ui_hold: bool,
+    pub chart_debug_ui_flick: bool,
+    pub chart_debug_ui_drag: bool,
+    /// 「实时 BPM」：显示最近一次判定的按键时刻的 BPM，括号里是整张谱面的 BPM 范围。
+    pub chart_debug_ui_bpm: bool,
+    /// 「实时 BPM 染色」：把 BPM 与全谱主流 BPM 不同的按键染成按 BPM 区分的深色，并在按键下方标出该 BPM。
+    /// 不依赖「实时 BPM」的文本开关，两者可以各开各的。
+    pub chart_debug_ui_bpm_color: bool,
+    /// 「实时 BPM 染色」的 BPM 文本离按键中心向下多少（谱面坐标，1 约等于画面半高）。
+    pub chart_debug_ui_bpm_text_offset: f32,
+    /// 「实时 BPM 染色」的 BPM 文本字号，与 `Ui::text` 的 size 同单位。
+    pub chart_debug_ui_bpm_text_size: f32,
     pub chart_ratio: f32,
+    pub effect_chart_input: bool,
     pub all_good: bool,
     pub all_bad: bool,
     /// 「落点模拟」：只在 AUTOPLAY 下生效。
@@ -97,11 +155,33 @@ pub struct Config {
     /// 打击特效跟随按键旋转：开启时打击特效贴图跟着按键的判定线旋转角一起转；
     /// 关闭时沿用资源包 `info.yml` 里的 `hitFxRotate`
     pub hit_fx_follow_rotation: bool,
+    /// 「正弦轨迹」：按键整体一直上下跳动。纯视觉 —— 只动模型矩阵，判定用的时刻 / 高度一个字节都不动。
+    /// 轨迹是正弦 `y = A · sin(ω t + φ)`（勾了「整体绝对值」就是 `A · |sin(ω t + φ)|`），t 是谱面时间
+    pub note_bounce: bool,
+    /// 「正弦轨迹」的 A：幅度，世界单位，1.0 = 屏幕半高（默认 0.05，即半高的 5%）。
+    /// 幅度按屏幕高度算而不是按谱面高度算，换分辨率 / 换画幅时看到的跳动比例一致
+    pub note_bounce_amplitude: f32,
+    /// 「正弦轨迹」的 ω：角频率（rad/s，默认 12.566 = 每秒 2 个周期）
+    pub note_bounce_omega: f32,
+    /// 「正弦轨迹」的 φ：相位（弧度，默认 0），整体时间上的平移
+    pub note_bounce_phase: f32,
+    /// 「正弦轨迹」的整体绝对值：打开后取 `|sin|`，只朝一个方向跳（像球落地反弹），关掉则上下对称
+    pub note_bounce_absolute: bool,
+    /// 「卡顿变速」：全谱按固定周期「停一下、再窜一下」，像原谱里那种一闪一闪的变速。
+    /// 改的是谱面的滚动速度曲线，不是纯视觉：按键高度按新曲线重新烘焙，判定时刻仍落在判定线上
+    pub stutter_speed: bool,
+    /// 「卡顿变速」的周期（秒，默认 0.2）：每段「冻结 + 冲刺」的总长，0.2 = 每秒 5 闪
+    pub stutter_speed_interval: f32,
+    /// 「卡顿变速」每周期里冻结的比例（0~0.99，默认 0.8）：前 80% 停住，后 20% 按 5 倍速冲过去
+    pub stutter_speed_freeze: f32,
     pub player_name: String,
     pub player_rks: f32,
     pub res_pack_path: Option<String>,
     pub sample_count: u32,
     pub low_resolution_mode: bool,
+    /// 渲染分辨率倍率（0.25~1.0，1 = 按窗口原尺寸渲染）：小于 1 时谱面画进一张更小的缓冲
+    /// 再放大到窗口，省性能 / 出颗粒感；与「低分辨率模式」互斥时以低分辨率模式（×0.5）为准
+    pub render_scale: f32,
     pub show_acc: bool,
     pub speed: f32,
     pub touch_debug: bool,
@@ -110,6 +190,13 @@ pub struct Config {
     pub volume_bgm: f32,
     pub watermark: String,
     pub notecolor: String,
+    /// 按键不透明度：乘在按键的 alpha 上，长按条、贴图、文字一起变。1 = 原样，0 = 完全看不见。
+    pub note_alpha: f32,
+    /// 长按条本体不透明度：只压暗条身，头尾端帽仍按「按键透明度」画。曲线 / 扫线 / 旋转式的
+    /// 条身与端帽是同一笔画出来的，那几条路径整条一起变
+    pub hold_body_alpha: f32,
+    /// 长按条宽度倍率（1 = 皮肤原样）：条身与头尾端帽的横向尺寸一起放大 / 缩小
+    pub hold_width_scale: f32,
     /// 「Rr」演出：由输入谱面文件名强制开启，不暴露成配置项；排版的这几项调试只在这一模式下生效。
     pub rr_sp: bool,
     /// 「Rr」演出 · 打击特效调试：颜色覆盖（`#RRGGBB`）。留空则用全局的 `hitcolor`，再没有就用资源包里的 AP 色。
@@ -119,6 +206,18 @@ pub struct Config {
     /// 「Rr」演出 · 打击特效调试：动画速度倍率，1.0 为资源包自带的时长，2.0 则整段动画快一倍。
     pub rr_hit_fx_speed: f32,
     pub hitcolor: String,
+    /// 打击特效大小倍率（1 = 资源包原值）：乘在资源包自带的 `hitFxScale` 上
+    pub hit_fx_scale: f32,
+    /// 打击特效不透明度（1 = 原样，0 = 完全看不见）
+    pub hit_fx_alpha: f32,
+    /// 打击特效颜色 · TAP（`#RRGGBB`，留空则沿用「打击特效染色」/ 资源包 AP 色）
+    pub hit_fx_color_tap: String,
+    /// 打击特效颜色 · Drag（留空则沿用「打击特效染色」/ 资源包 AP 色）
+    pub hit_fx_color_drag: String,
+    /// 打击特效颜色 · Hold（头、尾与持续粒子同色）
+    pub hit_fx_color_hold: String,
+    /// 打击特效颜色 · Flick
+    pub hit_fx_color_flick: String,
     pub linecolor: String,
     pub roman: bool,
     pub chinese: bool,
@@ -135,7 +234,38 @@ pub struct Config {
 
     pub render_line: bool,
     pub render_line_extra: bool,
+    /// 「判定线粗细倍率」：线段判定线（`render_line` 的普通判定线）的粗细乘上这个值。
+    /// 1.0 = 皮肤原样，0.5 = 一半粗，2.0 = 两倍粗；贴图 / gif / 文字 / 画笔判定线不受影响。
+    pub line_thickness_scale: f32,
+    /// 「判定线不透明度」：判定线整体的 alpha 倍率（1 = 皮肤原样，0 = 整条不画）。
+    /// 只乘在判定线自己的 alpha 上，按键、判定范围与其它元素不受影响
+    pub line_alpha: f32,
+    pub hide_notes_on_negative_line_alpha: bool,
     pub render_note: bool,
+    /// 「噪域按键」：按键不再画皮肤贴图，而是把每个按键的矩形交给噪域那一层，用噪域材质画出来。
+    ///
+    /// 几何与位置和按键本体完全一致（同一套模型变换），只是换了渲染通路：`Note::render`
+    /// 把四边形推进 `Resource::note_noise_quads`，`block_area::native::render_all` 再把它们
+    /// 当成真方块并进噪域那一趟 —— 所以噪域材质、颜色、密度、扭曲全都跟着噪域配置走。
+    /// 曲线长条 / 旋转式弧线仍按原样画：它们的条身不是一块矩形，塞不进噪域方块。
+    pub noise_note: bool,
+    /// 「噪域按键」的染色：把按键那块噪域方块按**按键类型**上色 —— 取皮肤里那类按键贴图的
+    /// 代表色（Tap 蓝 / Drag 黄 / Flick 红 / Hold 灰蓝），再乘上这颗按键本来要画的颜色：
+    /// 没单独指定颜色时就是类型色，谱面或「按键染色」给了颜色时再跟着那个颜色偏。
+    ///
+    /// 只在 `noise_note` 打开时有效；关掉时噪域方块保持噪域原本的颜色。
+    pub noise_note_tint: bool,
+    /// 「噪域判定线」：判定线本体不再画直线，而是把每条判定线的矩形交给噪域那一层。
+    ///
+    /// 与「噪域按键」同一条通路：`JudgeLine::render` 把矩形推进 `Resource::line_noise_quads`，
+    /// `block_area::native::render_all` 再把它们当成真方块并进噪域那一趟 —— 所以噪域材质、
+    /// 颜色、密度、扭曲全都跟着噪域配置走。只对普通（线段）判定线生效：贴图 / gif / 文字 /
+    /// 画笔判定线不是一块矩形，仍按原样画。
+    pub noise_line: bool,
+    /// 「噪域判定线」的染色：把判定线那块噪域方块染成**这条判定线自己的颜色**。
+    ///
+    /// 只在 `noise_line` 打开时有效；关掉时噪域方块保持噪域原本的颜色。
+    pub noise_line_tint: bool,
     pub render_double_hint: bool,
     /// 「待判按键」：把**最近一个将要判定**的按键染成 `pending_note_color` 再画一遍。
     ///
@@ -153,6 +283,26 @@ pub struct Config {
     pub render_ui_score: bool,
     pub render_ui_combo: bool,
     pub render_ui_bar: bool,
+    /// 「Milthm 界面」：游玩界面换成 Milthm 的布局与字体（分数 / 连击 / 曲名 / 难度 / 准确率 /
+    /// 暂停键 / 顶部进度条）。只换界面，按键皮肤与判定线不受影响。
+    pub render_ui_milthm: bool,
+    /// 「颠倒界面」的谱面开关：谱面相对屏幕的水平中线（中心 X 轴）镜像。
+    ///
+    /// 靠 `Chart::render` 的模型矩阵把 y 比例取反实现（与 `flip_x` 的 x 比例取反对称），
+    /// 噪域、判定线文字、打击特效与坏键标记都跟着模型走。与 `flip_x` 可以同时开启；
+    /// 与 `flip_ui`（界面颠倒）各自独立。
+    pub flip_chart: bool,
+    /// 「颠倒界面」的界面开关：分数 / 连击 / 曲名 / 难度等界面元素原地转 180°（位置不变）。
+    ///
+    /// 游戏内 UI 由 `Ui::flip_ui` 逐个元素绕自身包围盒中心旋转；谱面本身不受它影响，
+    /// 见 `flip_chart`。
+    pub flip_ui: bool,
+    /// 「镜像角度」：谱面按给定角度做镜像（度，自动对 360 取余）。
+    ///
+    /// 0（含 360 的整数倍）表示不镜像；其余值是镜线与屏幕水平线的夹角，顺时针为正。
+    /// 它独立叠加在 `flip_x` / `flip_chart` 之后 —— 先按那两个开关摆好谱面，再整体镜像；
+    /// 判定线、按键、噪域、打击特效与触控判定都跟着一起镜像。
+    pub mirror_angle: f32,
     /// 「雪降SP」特殊演出：由输入谱面的文件名强制开启，**不暴露成配置项**（配置文件里留空即可）。
     ///
     /// 打开后右下角难度文本与分数改成伪装值、240 COMBO 处把分数滚回真实值、
@@ -329,6 +479,108 @@ pub struct Config {
     /// 「もぺもぺSP」演出：第二种红的乘算系数 rgb（0~1），用在三段长镜头上，
     /// 比 A 更暗更纯（绿蓝压得更狠），默认 `#573B0F`
     pub mopemope_sp_color_b: [f32; 3],
+    /// 「Message SP」演出：七趟整屏后处理（万花筒 → 暗角 → 故障 → 光带 → 镜头畸变 → 曝光 → 泛光）
+    /// 加一层方块粒子。由输入谱面文件名强制开启，不暴露成配置项。
+    ///
+    /// 贴图由 `appendant/appendant.message.zip` 提供（不随程序分发）。缺包时退化：万花筒与粒子不画，
+    /// 故障那一趟改用程序内生成的噪点，其余几趟不受影响。
+    pub message_sp_mode: bool,
+    /// 「Message SP」演出：随时间变化的量走参考时间轴。
+    /// 关掉就全部改用下面各项的固定值，方便单趟调参。
+    pub message_timeline: bool,
+    /// 「Message SP」演出：整体平移的秒数（正值 = 演出比音乐晚出现）
+    pub message_time_offset: f64,
+    /// 「Message SP」演出：这个时刻之后连背景图一起藏掉（0 表示不藏，整段一直画背景）
+    pub message_bg_hide_time: f64,
+    /// 「Message SP」演出：各趟后处理的总开关，关掉就整趟不跑（省一次全屏 pass，也便于逐趟对照）
+    pub message_pass_kaleido: bool,
+    pub message_pass_vignette: bool,
+    pub message_pass_glitch: bool,
+    pub message_pass_band: bool,
+    pub message_pass_lens: bool,
+    pub message_pass_esc: bool,
+    pub message_pass_bloom: bool,
+    pub message_pass_particles: bool,
+    /// 「Message SP」暗角：中心到边缘的过渡宽度
+    pub message_vignette_smoothness: f32,
+    /// 「Message SP」暗角：开始压暗的半径（负值 = 整屏压黑，`darkness` 大于 1 时反相）
+    pub message_vignette_radius: f32,
+    /// 「Message SP」暗角：压暗强度，同时乘在时间轴求出的值上（调 0 可关掉暗角本身）
+    pub message_vignette_darkness: f32,
+    /// 「Message SP」暗角：叠在画面上的噪点亮度
+    pub message_vignette_noise: f32,
+    /// 「Message SP」暗角：那层细横线的亮度
+    pub message_vignette_line: f32,
+    /// 「Message SP」暗角：时间轴模式的整体倍率
+    pub message_vignette_strength: f32,
+    /// 「Message SP」镜头畸变：缩放半径（数值越大畸变越弱，参考值 125）
+    pub message_lens_size: f32,
+    /// 「Message SP」镜头畸变：收敛量（负值向内缩，参考值 -8 ~ -16）
+    pub message_lens_convergence: f32,
+    /// 「Message SP」镜头畸变：边缘羽化的宽度
+    pub message_lens_edge: f32,
+    /// 「Message SP」镜头畸变：横向宽高比
+    pub message_lens_aspect: f32,
+    /// 「Message SP」故障：抽样位移的幅度
+    pub message_glitch_range: f32,
+    /// 「Message SP」故障：时间轴模式的整体倍率
+    pub message_glitch_strength: f32,
+    /// 「Message SP」光带：带宽（1 = 整屏都落在带内，于是整屏反相）
+    pub message_band_width: f32,
+    /// 「Message SP」光带：带边羽化宽度
+    pub message_band_smoothness: f32,
+    /// 「Message SP」光带：亮度
+    pub message_band_brightness: f32,
+    /// 「Message SP」光带：true 时带是竖着的（参考里是横带，即 false）
+    pub message_band_vertical: bool,
+    /// 「Message SP」万花筒：混合比例（0 = 全用原画面）
+    pub message_kaleido_mix: f32,
+    /// 「Message SP」万花筒：时间轴模式的整体倍率
+    pub message_kaleido_strength: f32,
+    /// 「Message SP」万花筒：彩色贴图的对比度
+    pub message_kaleido_contrast: f32,
+    /// 「Message SP」万花筒：彩色贴图的饱和度
+    pub message_kaleido_saturation: f32,
+    /// 「Message SP」万花筒：色相偏移（0~1 是一整圈）
+    pub message_kaleido_hue: f32,
+    /// 「Message SP」万花筒：中心蒙板半径（中心保留原画面）
+    pub message_kaleido_center: f32,
+    /// 「Message SP」万花筒：中心蒙板的羽化宽度
+    pub message_kaleido_smoothness: f32,
+    /// 「Message SP」曝光：亮度倍率
+    pub message_exposure: f32,
+    /// 「Message SP」曝光：饱和度倍率（同时乘在时间轴求出的值上）
+    pub message_saturation: f32,
+    /// 「Message SP」曝光：对比度倍率
+    pub message_contrast: f32,
+    /// 「Message SP」泛光：亮度（0 = 不跑这一趟）
+    pub message_bloom_brightness: f32,
+    /// 「Message SP」泛光：时间轴模式的整体倍率
+    pub message_bloom_strength: f32,
+    /// 「Message SP」泛光：合成强度（大于 1 时亮部会更糊）
+    pub message_bloom_intensity: f32,
+    /// 「Message SP」泛光：亮部提取的阈值
+    pub message_bloom_threshold: f32,
+    /// 「Message SP」泛光：采样半径
+    pub message_bloom_radius: f32,
+    /// 「Message SP」方块粒子：出场时刻（秒）
+    pub message_particle_start: f64,
+    /// 「Message SP」方块粒子：每个方块的存活秒数
+    pub message_particle_lifetime: f64,
+    /// 「Message SP」方块粒子：每层同时存在的个数（上下各一层）
+    pub message_particle_count: u32,
+    /// 「Message SP」方块粒子：方块边长（按画面高度的一半计）
+    pub message_particle_size: f32,
+    /// 「Message SP」方块粒子：往上飘的速度（同上，按画面高度的一半每秒计）
+    pub message_particle_speed: f32,
+    /// 「Message SP」方块粒子：屏幕这个高度（0 = 底边、1 = 顶边，按画面上半点归一化后）以上的部分淡出
+    pub message_particle_hide_y: f32,
+    /// 「Message SP」方块粒子：上面那条淡出边界的羽化宽度
+    pub message_particle_hide_smoothness: f32,
+    /// 「Message SP」方块粒子：是否在方块外再画一层低透明光晕
+    pub message_particle_glow: bool,
+    /// 「Message SP」方块粒子：整体透明度
+    pub message_particle_opacity: f32,
     pub render_bg: bool,
     pub render_bg_dim: bool,
     /// 「纯色背景」：`Some(rgb)`（0~1）时不画谱面背景贴图，整屏直接铺这一个颜色；
@@ -453,10 +705,43 @@ pub struct Config {
     /// 默认 500.（实际上等于不限）。
     pub water_sfx_max: f32,
 
-    /// 「噪域颜色」：简化噪域的填充颜色 rgb（0~1），默认红；
+    // ---- 「谱面进岩浆」（高级 → 更多）----
+    /// 「谱面进岩浆」总开关（高级 → 更多）：打击按键时在谱面上方留下一小块岩浆并启用按键的灼烧血量。
+    /// 岩浆贴在屏幕顶边往下蔓延，碰到岩浆的按键开始灼烧，血量归零即死亡。默认关闭。
+    pub lava_fall: bool,
+    /// 岩浆的不透明度（0~1）。默认 0.85。
+    pub lava_opacity: f32,
+    /// 岩浆向下蔓延 / 下落的速度，单位「屏幕高 / 秒」。默认 0.12。
+    pub lava_flow_speed: f32,
+    /// 每块岩浆的半宽（屏幕宽的一半是 1）：宽度 = 2 × 这个值。默认 0.12。
+    pub lava_blob_size: f32,
+    /// 每块岩浆的最大长度：屏幕高的几分之几（1 = 整屏高）。长满之后整块开始往下掉。默认 0.35。
+    pub lava_length: f32,
+    /// 每个按键的血量（点）。碰到岩浆后按下面的节奏扣血，归零即「灼烧死亡」。默认 1.。
+    pub lava_hp: f32,
+    /// 「碰到岩浆后多久才开始灼烧」（秒）：碰到岩浆的这段时间里不扣血，烧够这么久之后才开始按
+    /// `lava_damage_interval` 的节奏扣血。**一旦点燃就不会熄灭**，离开岩浆也继续烧。默认 1.。
+    pub lava_burn_delay: f32,
+    /// 每次扣血的血量（点）。默认 1.。
+    pub lava_damage: f32,
+    /// 两次扣血之间的间隔（秒）：烧够 `lava_burn_delay` 之后每这么多秒扣一次 `lava_damage`，
+    /// 同时闪红一次并播一次灼烧 + 受击音效。默认 1.。
+    pub lava_damage_interval: f32,
+    /// 按键死亡后「常红 + 倾斜 + 淡出」持续多久（秒），之后彻底消失。默认 0.5。
+    pub lava_death_time: f32,
+    /// 按键死亡瞬间喷出的粒子数量。默认 8.。
+    pub lava_death_particles: f32,
+    /// 灼烧 / 受击音效的音量（0~1），音效取 `appendant/appendant.lavafall.zip` 里 `hit/` 下的素材
+    /// （缺包则不出声）。默认 0.5。
+    pub lava_sfx_volume: f32,
+    /// 灼烧 / 受击音效的并发上限：同一时刻最多同时响几个（夹到 1~512，小数向下取整）。
+    /// 默认 500.（实际上等于不限）。
+    pub lava_sfx_max: f32,
+
+    /// 「噪域颜色」：简化噪域的填充颜色 rgb（0~1），默认 `#E61A1A`（红）；
     /// `enable` **之前**用它的淡色（向白色混 60%），减算块两种颜色都取反
     pub block_area_color: [f32; 3],
-    /// 「噪域颜色」：**完整（非简化）噪域**的颜色 rgb（0~1），默认红。
+    /// 「噪域颜色」：**完整（非简化）噪域**的颜色 rgb（0~1），默认 `#E61A1A`（红）。
     ///
     /// 实现是**色相映射**：官方那套配色（填充 / 描边 / 辉光 / 未启用填充）色相全是 0（纯红），
     /// 所以只取这个颜色的色相去整体旋转它们，饱和度与明度保持官方值 ⇒ 换任何颜色都保住原版
@@ -465,6 +750,18 @@ pub struct Config {
     /// 「噪域不透明度」：简化噪域填充的 alpha（0~1，默认 0.25）。< 1 时会另外补一圈合并后的
     /// 最外框，那一圈恒为 alpha = 1，不受这个值影响
     pub block_area_alpha: f32,
+    pub block_area_reveal: bool,
+    pub block_area_reveal_cutouts: bool,
+    pub block_area_reveal_outline: bool,
+    pub block_area_reveal_alpha: f32,
+    /// 「激活性对调」：把噪域「已生效」与「未生效」两种画法互换 —— 原本实心那段改用未生效
+    /// 的画法，`enable` 之前与 `disable` 之后反而按实心画。默认 `false`。
+    ///
+    /// 只换画法与遮挡，不换噪域的出现 / 消失时刻（`appear` / `disappear`）。也只作用于原生
+    /// （百分比）噪域：rpe-next 那套的生效期是一串区间而不是一对时刻，没有可对调的东西。
+    pub block_area_swap_activation: bool,
+    pub block_area_draw_on_top: bool,
+    pub block_area_ignore_skin: bool,
     /// 「噪域密度」：噪域边缘那圈像素颗粒的疏密，默认 2.5（= 1 时是上游硬编码的 `width / 8` 栅格）。
     /// 越大 ⇒ 颗粒格子越小、边缘越细越密、越贴近方块轮廓；越小 ⇒ 格子越大越粗。
     /// 落点是掩码栅格化的格边长（`native\mask.rs` 的 `Masks::cell`，`8 / density` 后夹到 2~32），
@@ -482,6 +779,19 @@ pub struct Config {
     /// 「扭曲强度」：噪声把采样坐标推开的幅度（`_DisplaceStrength`，官方 0.15）。
     /// 0 = 完全不扭曲，越大噪域里那层插画被揉得越厉害
     pub block_area_displace_strength: f32,
+    /// 「取色半径」：噪域从周围取色时把取色点再推开的倍数（`_ColorRadius`，默认 1.0 = 官方行为）。
+    ///
+    /// 噪域填的其实是「被噪声推开一段距离处的场景」：偏移 = 扭曲强度 × 本值 × 噪声位移向量，
+    /// 所以本值放大的是同一套噪声位移，不改变它的形状。0 = 只取原位颜色
+    ///（噪域与它盖住的那块画面同色），越大混进来的周围颜色越远。只在「噪域扭曲」开着时有意义。
+    pub block_area_color_radius: f32,
+    /// 「背景混入」：填充里露出底下画面的比例（`_FillStrength`，官方 0.667）。
+    ///
+    /// 噪域填充是「方块自己的颜色」与「该处的屏幕快照」混出来的：本值就是快照的权重。
+    /// 1 = 填充几乎全是背后的画面（只剩调色与火花），0 = 纯填充色 —— 噪域不再粘上背景的颜色，
+    /// 火花点阵也一并消失（它是跟着快照一起混进填充的那一层）。「岩浆噪域」开着时强制为 0。
+    /// 注意它不影响「取色半径」：那个只决定快照取哪个像素，本值决定这个像素的颜色占多少。
+    pub block_area_fill_strength: f32,
     /// 「颗粒大小」：场景快照的像素颗粒尺度（`_BackgroundPixelScale`，官方 6.0，代码里夹了下限 1.0）。
     /// 越大颗粒越粗，1 = 不像素化
     pub block_area_pixel_scale: f32,
@@ -496,6 +806,49 @@ pub struct Config {
     /// 把采样坐标推开，幅度是 `0.1 × 本值`（0.1 是上游硬编码），这个位移就是边缘锯齿的
     /// 唯一来源 —— 置 0 边缘会变成干净的直边矩形。默认 1.0（= 官方观感）
     pub block_area_edge_noise: f32,
+    /// 「边界不透明度」：噪域外圈那道描边的 alpha（`_EdgeOpacity`，官方 0.8）。
+    /// 置 0 只去掉描边，辉光与填充不受影响
+    pub block_area_edge_opacity: f32,
+    /// 「边界颜色」：噪域外圈描边的颜色。默认就是官方描边色；填的仍是官方色时
+    /// 跟着 `block_area_normal_color` 的色相旋转，换成别的颜色就固定用它
+    pub block_area_edge_color: Option<[f32; 3]>,
+    /// 「辉光强度」：描边外侧那圈辉光的强度（`_GlowIntensity`，官方 0.8），0 = 无辉光
+    pub block_area_glow_intensity: f32,
+    /// 「辉光颜色」：辉光的颜色。默认就是官方辉光色（同样跟着 `block_area_normal_color`
+    /// 的色相旋转）；换成别的颜色就固定用它
+    pub block_area_glow_color: Option<[f32; 3]>,
+    /// 「流光速度」：噪域表面那道光扫过的速度（`_ShineSpeed`，官方 37.9）。0 = 关掉流光
+    pub block_area_shine_speed: f32,
+    /// 「流光亮度」：流光叠在噪域上的亮度（`_ShineBrightness`，官方 0.12）
+    pub block_area_shine_brightness: f32,
+    /// 「未激活不透明度」：还没到生效时间的噪域块的 alpha（`uDisabledFillOpacity`，
+    /// 官方 0.4）。铺满全屏的谱面里调低它能让灰块退到背景里
+    pub block_area_disabled_opacity: f32,
+    /// 「取色模糊」：场景快照的模糊半径（`_ColorBlur`，单位是快照纹素，官方 0 = 不模糊）。
+    ///
+    /// 快照本来是每个像素单点取色，所以背景混入一开就能看出一块块像素；本值 > 0 时改成
+    /// 中心 + 上下左右 5 点平均（`1` 约等于 3×3 的观感），再大只是把采样点推得更开。
+    /// 只在「背景混入」大于 0 时有意义
+    pub block_area_color_blur: f32,
+    /// 「噪点演化速度」：噪域噪声图案本身的变化速度（`_NoiseEvoSpeed`，官方 0.03）。
+    /// 0 = 噪点完全静止，出片时画面不再自己抖动
+    pub block_area_noise_evo_speed: f32,
+    /// 「火花颜色」：火花点阵的颜色。默认就是官方火花色
+    pub block_area_spark_color: Option<[f32; 3]>,
+    /// 「火花强度」：火花点阵的密度 / 亮度（`_SparkMapOpacity`，官方 5.69）。
+    /// 「噪域火花」关掉时这一项不生效
+    pub block_area_spark_opacity: f32,
+    /// 「火花色相抖动」：火花点阵色相的随机偏移幅度（`_SparkHueShiftAmount`，官方 0.2）。
+    /// 0 = 每颗火花同色，1 以上变化更乱
+    pub block_area_spark_hue_shift: f32,
+    /// 「火花位移」：火花点阵取样点的偏移幅度（`_SparkDisplaceIntensity`，官方 2.39）。
+    /// 越大火花越散、越碎
+    pub block_area_spark_displace: f32,
+    /// 「噪域色调」：噪域亮部那层着色（`_NoiseTint`）。默认就是官方色
+    pub block_area_noise_tint: Option<[f32; 3]>,
+    /// 「填充明暗对比」：噪点把填充压暗的幅度（`_DisplaceBlendIntensity`，官方 0.411）。
+    /// 越大噪点越明显、填充越「脏」，0 = 填充是平的
+    pub block_area_displace_blend: f32,
     /// 「直接镂空」：简化噪域里不显示挖孔噪域（减算块），而是直接把它盖住的那片区域
     /// 还原成下面的画面，并照常生成合并最外框（默认关闭）
     pub direct_block_hollow: bool,
@@ -577,6 +930,39 @@ pub struct Config {
     pub fixed_lane_hold_length: bool,
     /// 「定轨谱面」是否启用单侧第 3 条轨道：关掉时常规 4 条排不下的按键会叠在最近的轨道上。
     pub fixed_lane_third: bool,
+    /// 「旋转式谱面」：把所有按键钉在以屏幕中心为圆心、半径为 `rotary_chart_radius` 的圆周上，
+    /// 按键角度由判定时刻决定，一条穿过圆心的长判定线以 `rotary_chart_speed` 扫过按键
+    /// （见 `core::rotary`）。与其它谱面修改互斥，谱面文件不受影响，默认关闭。
+    pub rotary_chart: bool,
+    /// 「旋转式谱面」扫描角速度（度/秒）：正数逆时针、负数顺时针；判定线每转一圈是一轮按键。
+    pub rotary_chart_speed: f64,
+    /// 「旋转式谱面」圆半径（世界单位，`1` 是半个屏宽）。
+    pub rotary_chart_radius: f32,
+    /// 「旋转式谱面」是否让同一时刻的按键完全重叠：关掉时它们沿半径方向按层错开。
+    pub rotary_chart_overlap: bool,
+    /// 「旋转式谱面」沿半径方向的层间距（世界单位）：判定时刻太近的按键靠它错开。
+    pub rotary_chart_offset: f32,
+    /// 「旋转式谱面」的长按条身是否贴着圆周画成弧：关掉时是一条朝圆心方向伸出的直条。
+    pub rotary_chart_arc: bool,
+    /// 「扫线式谱面」：按键留在自己原来的横坐标上，一条横贯屏幕的判定线沿纵向来回扫过它们 ——
+    /// 判定线扫到某颗按键的纵坐标时正好是它的判定时刻（见 `core::sweep`）。按键皮肤也跟着扫向走：
+    /// 往上扫的那一趟用单押版、掉头往下扫的那一趟用多押版。与其它谱面修改互斥，
+    /// 谱面文件不受影响，默认关闭。
+    pub sweep_chart: bool,
+    /// 「扫线式谱面」扫动速度（屏幕高度/秒）：越大扫得越快、屏幕上同时看到的按键越少；
+    /// `0` 等于判定线不动（所有按键都堆在起点上）。
+    pub sweep_chart_speed: f32,
+    /// 「扫线式谱面」安全区：折返处离上下屏幕边的距离（占屏幕高度的比例，`0.28` = 各留 28%）。
+    /// 两条界线会以半透明判定线的形式画在屏幕上。
+    pub sweep_chart_safe: f32,
+    /// 「扫线式谱面」浮现结束（＝可见范围）：判定前多少趟完全显现，占一趟扫动（判定线扫过整屏一次）的比例。
+    /// `0.4` = 一趟的四成（默认），`1` = 整整一趟，越小屏幕上同时看到的实心按键越少。
+    pub sweep_chart_window: f32,
+    /// 「扫线式谱面」浮现开始：判定前多少趟开始从全透明淡入（`0.5` = 半趟前；与上面那个值之差就是浮现时长）。
+    pub sweep_chart_fade: f32,
+    /// 「扫线式谱面」未轮到这一趟的按键（提前露出、属于另一个扫向的）的不透明度：
+    /// `1` = 与同一趟的按键一样（默认），`0.5` = 半透明，`0` = 完全看不见。
+    pub sweep_chart_early_alpha: f32,
     /// 「谱面修改 · 按键替换」：按 `chart_mod_replace_*` 四组映射把按键换成另一种键型，四种源键型
     /// 各自独立（换成长按时补一小截，见 `core::chart_mod`）。默认关闭。
     pub chart_mod_replace: bool,
@@ -669,6 +1055,8 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
+        // 八套演出的可调参数取自 assets/chart-animation.toml，改默认值改那个文件即可
+        let a = crate::chart_animation::defaults();
         Self {
             #[cfg(not(feature = "play"))]
             auto_tweak_offset: false,
@@ -690,7 +1078,22 @@ impl Default for Config {
             chart_debug_line_fields: "id,parent,height,ulp,z,aui,anchor,kind".to_owned(),
             chart_debug_note: 0.0,
             chart_debug_note_fields: "line,time,height,base,speed,above,fake,angle".to_owned(),
+            chart_debug_ui: false,
+            chart_debug_ui_anchor_x: 0.0,
+            chart_debug_ui_anchor_y: -0.75,
+            chart_debug_ui_size: 0.9,
+            chart_debug_ui_alpha: 1.0,
+            chart_debug_ui_note_count: true,
+            chart_debug_ui_tap: false,
+            chart_debug_ui_hold: false,
+            chart_debug_ui_flick: false,
+            chart_debug_ui_drag: false,
+            chart_debug_ui_bpm: false,
+            chart_debug_ui_bpm_color: false,
+            chart_debug_ui_bpm_text_offset: 0.04,
+            chart_debug_ui_bpm_text_size: 0.4,
             chart_ratio: 1.0,
+            effect_chart_input: false,
             all_good: false,
             all_bad: false,
             touch_sim: false,
@@ -711,11 +1114,20 @@ impl Default for Config {
             hit_fx_random_flip: false,
             hit_fx_random_flip_chance: 0.5,
             hit_fx_follow_rotation: false,
+            note_bounce: false,
+            note_bounce_amplitude: 0.05,
+            note_bounce_omega: 12.566,
+            note_bounce_phase: 0.,
+            note_bounce_absolute: false,
+            stutter_speed: false,
+            stutter_speed_interval: 0.2,
+            stutter_speed_freeze: 0.8,
             player_name: "Guest".to_string(),
             player_rks: 15.,
             res_pack_path: None,
             sample_count: 1,
             low_resolution_mode: false,
+            render_scale: 1.0,
             show_acc: false,
             speed: 1.0,
             touch_debug: false,
@@ -724,11 +1136,20 @@ impl Default for Config {
             volume_bgm: 1.0,
             watermark: "".to_string(),
             notecolor: "".to_string(),
+            note_alpha: 1.0,
+            hold_body_alpha: 1.0,
+            hold_width_scale: 1.0,
             rr_sp: false,
-            rr_hit_fx_color: "#FBA373".to_string(),
-            rr_hit_fx_scale: 1.,
-            rr_hit_fx_speed: 1.,
+            rr_hit_fx_color: a.rr.hit_fx_color.clone(),
+            rr_hit_fx_scale: a.rr.hit_fx_scale,
+            rr_hit_fx_speed: a.rr.hit_fx_speed,
             hitcolor: "".to_string(),
+            hit_fx_scale: 1.0,
+            hit_fx_alpha: 1.0,
+            hit_fx_color_tap: "".to_string(),
+            hit_fx_color_drag: "".to_string(),
+            hit_fx_color_hold: "".to_string(),
+            hit_fx_color_flick: "".to_string(),
             linecolor: "".to_string(),
             roman: false,
             chinese: false,
@@ -744,7 +1165,14 @@ impl Default for Config {
 
             render_line: true,
             render_line_extra: true,
+            line_thickness_scale: 1.0,
+    line_alpha: 1.0,
+            hide_notes_on_negative_line_alpha: true,
             render_note: true,
+            noise_note: false,
+            noise_note_tint: false,
+            noise_line: false,
+            noise_line_tint: false,
             render_double_hint: true,
             render_pending_note: false,
             pending_note_color: [1., 0.18, 0.18],
@@ -755,87 +1183,143 @@ impl Default for Config {
             render_ui_score: true,
             render_ui_combo: true,
             render_ui_bar: true,
+            render_ui_milthm: false,
+            flip_chart: false,
+            flip_ui: false,
+            mirror_angle: 0.,
             xuejiang_sp_mode: false,
-            xuejiang_sp_fake_notes: 305.,
-            xuejiang_sp_fake_bar_seconds: 120.,
-            xuejiang_sp_burst_combo: 240,
-            xuejiang_sp_roll_scale: 0.75,
-            xuejiang_sp_diff_fake: "IN Lv.I2".to_owned(),
-            xuejiang_sp_diff_real: "SP Lv.?".to_owned(),
-            xuejiang_sp_volume_percentile: 0.99,
-            xuejiang_sp_volume_gamma: 1.05,
-            xuejiang_sp_volume_smooth: 0.07,
-            xuejiang_sp_face_hit_start: 170.7692,
-            xuejiang_sp_face_period: 4.1026,
-            xuejiang_sp_face_rounds: 4,
-            xuejiang_sp_face_lead_show: 3.5897,
-            xuejiang_sp_face_lead_roll: 2.8205,
-            xuejiang_sp_face_text_show: "(⊙o⊙)".to_owned(),
-            xuejiang_sp_face_text_roll: "(⊙ω⊙)".to_owned(),
-            xuejiang_sp_face_text_hit: "Ｏ(≧▽≦)Ｏ".to_owned(),
+            xuejiang_sp_fake_notes: a.xuejiang.fake_notes,
+            xuejiang_sp_fake_bar_seconds: a.xuejiang.fake_bar_seconds,
+            xuejiang_sp_burst_combo: a.xuejiang.burst_combo,
+            xuejiang_sp_roll_scale: a.xuejiang.roll_scale,
+            xuejiang_sp_diff_fake: a.xuejiang.diff_fake.clone(),
+            xuejiang_sp_diff_real: a.xuejiang.diff_real.clone(),
+            xuejiang_sp_volume_percentile: a.xuejiang.volume_percentile,
+            xuejiang_sp_volume_gamma: a.xuejiang.volume_gamma,
+            xuejiang_sp_volume_smooth: a.xuejiang.volume_smooth,
+            xuejiang_sp_face_hit_start: a.xuejiang.face_hit_start,
+            xuejiang_sp_face_period: a.xuejiang.face_period,
+            xuejiang_sp_face_rounds: a.xuejiang.face_rounds,
+            xuejiang_sp_face_lead_show: a.xuejiang.face_lead_show,
+            xuejiang_sp_face_lead_roll: a.xuejiang.face_lead_roll,
+            xuejiang_sp_face_text_show: a.xuejiang.face_text_show.clone(),
+            xuejiang_sp_face_text_roll: a.xuejiang.face_text_roll.clone(),
+            xuejiang_sp_face_text_hit: a.xuejiang.face_text_hit.clone(),
             baoying_sp_mode: false,
-            baoying_sp_wow_height: 0.043,
-            baoying_sp_wow_offset_x: 0.02,
-            baoying_sp_wow_offset_y: 0.02,
-            baoying_sp_title_height: 0.056,
-            baoying_sp_title_offset_x: 0.03,
-            baoying_sp_title_offset_y: 0.,
-            baoying_sp_score_offset_x: 0.,
-            baoying_sp_score_offset_y: 0.01,
-            baoying_sp_score_height: 0.05,
-            baoying_sp_score_gap: 0.003,
-            baoying_sp_score_squeeze: 1.1,
-            baoying_sp_combo_offset_x: 0.,
-            baoying_sp_combo_offset_y: 0.01,
-            baoying_sp_combo_height: 0.055,
-            baoying_sp_combo_gap: 0.,
-            baoying_sp_combo_squeeze: 1.1,
-            baoying_sp_combo_label_height: 0.055,
-            baoying_sp_combo_label_offset_x: 0.,
-            baoying_sp_combo_label_offset: 0.01,
-            baoying_sp_diff_height: 0.05,
-            baoying_sp_diff_gap_sp_lv: 0.1,
-            baoying_sp_diff_gap_lv_question: 0.,
-            baoying_sp_diff_squeeze: 1.2,
-            baoying_sp_diff_offset_x: -0.05,
-            baoying_sp_diff_offset_y: 0.029,
-            baoying_sp_digits_rtl: true,
-            baoying_sp_hit_fx_scale: 0.5,
-            baoying_sp_hit_fx_rotate: false,
-            baoying_sp_particle_count: 0,
+            baoying_sp_wow_height: a.baoying.wow_height,
+            baoying_sp_wow_offset_x: a.baoying.wow_offset_x,
+            baoying_sp_wow_offset_y: a.baoying.wow_offset_y,
+            baoying_sp_title_height: a.baoying.title_height,
+            baoying_sp_title_offset_x: a.baoying.title_offset_x,
+            baoying_sp_title_offset_y: a.baoying.title_offset_y,
+            baoying_sp_score_offset_x: a.baoying.score_offset_x,
+            baoying_sp_score_offset_y: a.baoying.score_offset_y,
+            baoying_sp_score_height: a.baoying.score_height,
+            baoying_sp_score_gap: a.baoying.score_gap,
+            baoying_sp_score_squeeze: a.baoying.score_squeeze,
+            baoying_sp_combo_offset_x: a.baoying.combo_offset_x,
+            baoying_sp_combo_offset_y: a.baoying.combo_offset_y,
+            baoying_sp_combo_height: a.baoying.combo_height,
+            baoying_sp_combo_gap: a.baoying.combo_gap,
+            baoying_sp_combo_squeeze: a.baoying.combo_squeeze,
+            baoying_sp_combo_label_height: a.baoying.combo_label_height,
+            baoying_sp_combo_label_offset_x: a.baoying.combo_label_offset_x,
+            baoying_sp_combo_label_offset: a.baoying.combo_label_offset,
+            baoying_sp_diff_height: a.baoying.diff_height,
+            baoying_sp_diff_gap_sp_lv: a.baoying.diff_gap_sp_lv,
+            baoying_sp_diff_gap_lv_question: a.baoying.diff_gap_lv_question,
+            baoying_sp_diff_squeeze: a.baoying.diff_squeeze,
+            baoying_sp_diff_offset_x: a.baoying.diff_offset_x,
+            baoying_sp_diff_offset_y: a.baoying.diff_offset_y,
+            baoying_sp_digits_rtl: a.baoying.digits_rtl,
+            baoying_sp_hit_fx_scale: a.baoying.hit_fx_scale,
+            baoying_sp_hit_fx_rotate: a.baoying.hit_fx_rotate,
+            baoying_sp_particle_count: a.baoying.particle_count,
             jingluan_sp_mode: false,
-            jingluan_sp_chan_height: 0.99,
-            jingluan_sp_chan_offset_y: -0.1,
-            jingluan_sp_chan_fade_in: 0.,
-            jingluan_sp_chan_fade_out: 0.,
-            jingluan_sp_guang_height: 1.0,
-            jingluan_sp_guang_offset_y: 0.,
-            jingluan_sp_guang_fade_in: 0.,
-            jingluan_sp_guang_fade_out: 0.,
-            jingluan_sp_mopemope_height: 1.0,
-            jingluan_sp_mopemope_offset_y: 0.,
-            jingluan_sp_mopemope_fade_in: 0.,
-            jingluan_sp_mopemope_fade_out: 0.,
-            jingluan_sp_dim: 0.18,
+            jingluan_sp_chan_height: a.jingluan.chan_height,
+            jingluan_sp_chan_offset_y: a.jingluan.chan_offset_y,
+            jingluan_sp_chan_fade_in: a.jingluan.chan_fade_in,
+            jingluan_sp_chan_fade_out: a.jingluan.chan_fade_out,
+            jingluan_sp_guang_height: a.jingluan.guang_height,
+            jingluan_sp_guang_offset_y: a.jingluan.guang_offset_y,
+            jingluan_sp_guang_fade_in: a.jingluan.guang_fade_in,
+            jingluan_sp_guang_fade_out: a.jingluan.guang_fade_out,
+            jingluan_sp_mopemope_height: a.jingluan.mopemope_height,
+            jingluan_sp_mopemope_offset_y: a.jingluan.mopemope_offset_y,
+            jingluan_sp_mopemope_fade_in: a.jingluan.mopemope_fade_in,
+            jingluan_sp_mopemope_fade_out: a.jingluan.mopemope_fade_out,
+            jingluan_sp_dim: a.jingluan.dim,
             qzkago_sp: false,
-            qzkago_sp_start: 77.07,
-            qzkago_sp_white_in: 65. / 60.,
-            qzkago_sp_white_out: 30. / 60.,
+            qzkago_sp_start: a.qzkago.start,
+            qzkago_sp_white_in: a.qzkago.white_in,
+            qzkago_sp_white_out: a.qzkago.white_out,
             clock_paradox_sp: false,
-            clock_paradox_sp_scale: 1.,
-            clock_paradox_sp_offset_x: 0.,
-            clock_paradox_sp_offset_y: 0.,
-            clock_paradox_sp_flash1_on: 108.020,
-            clock_paradox_sp_flash2_on: 109.720,
-            clock_paradox_sp_flash3_on: 111.42,
-            clock_paradox_sp_flash4_on: 142.287,
-            clock_paradox_sp_flash1_fade: 108.453,
-            clock_paradox_sp_flash2_fade: 110.170,
-            clock_paradox_sp_flash3_fade: 111.870,
-            clock_paradox_sp_flash4_fade: 145.077,
+            clock_paradox_sp_scale: a.clock_paradox.scale,
+            clock_paradox_sp_offset_x: a.clock_paradox.offset_x,
+            clock_paradox_sp_offset_y: a.clock_paradox.offset_y,
+            clock_paradox_sp_flash1_on: a.clock_paradox.flash1_on,
+            clock_paradox_sp_flash2_on: a.clock_paradox.flash2_on,
+            clock_paradox_sp_flash3_on: a.clock_paradox.flash3_on,
+            clock_paradox_sp_flash4_on: a.clock_paradox.flash4_on,
+            clock_paradox_sp_flash1_fade: a.clock_paradox.flash1_fade,
+            clock_paradox_sp_flash2_fade: a.clock_paradox.flash2_fade,
+            clock_paradox_sp_flash3_fade: a.clock_paradox.flash3_fade,
+            clock_paradox_sp_flash4_fade: a.clock_paradox.flash4_fade,
             mopemope_sp_mode: false,
-            mopemope_sp_color_a: [0.4118, 0.2980, 0.1412],
-            mopemope_sp_color_b: [0.3412, 0.2314, 0.0588],
+            mopemope_sp_color_a: a.mopemope.color_a,
+            mopemope_sp_color_b: a.mopemope.color_b,
+            message_sp_mode: false,
+            message_timeline: a.message.timeline,
+            message_time_offset: a.message.time_offset,
+            message_bg_hide_time: a.message.bg_hide_time,
+            message_pass_kaleido: a.message.pass_kaleido,
+            message_pass_vignette: a.message.pass_vignette,
+            message_pass_glitch: a.message.pass_glitch,
+            message_pass_band: a.message.pass_band,
+            message_pass_lens: a.message.pass_lens,
+            message_pass_esc: a.message.pass_esc,
+            message_pass_bloom: a.message.pass_bloom,
+            message_pass_particles: a.message.pass_particles,
+            message_vignette_smoothness: a.message.vignette_smoothness,
+            message_vignette_radius: a.message.vignette_radius,
+            message_vignette_darkness: a.message.vignette_darkness,
+            message_vignette_noise: a.message.vignette_noise,
+            message_vignette_line: a.message.vignette_line,
+            message_vignette_strength: a.message.vignette_strength,
+            message_lens_size: a.message.lens_size,
+            message_lens_convergence: a.message.lens_convergence,
+            message_lens_edge: a.message.lens_edge,
+            message_lens_aspect: a.message.lens_aspect,
+            message_glitch_range: a.message.glitch_range,
+            message_glitch_strength: a.message.glitch_strength,
+            message_band_width: a.message.band_width,
+            message_band_smoothness: a.message.band_smoothness,
+            message_band_brightness: a.message.band_brightness,
+            message_band_vertical: a.message.band_vertical,
+            message_kaleido_mix: a.message.kaleido_mix,
+            message_kaleido_strength: a.message.kaleido_strength,
+            message_kaleido_contrast: a.message.kaleido_contrast,
+            message_kaleido_saturation: a.message.kaleido_saturation,
+            message_kaleido_hue: a.message.kaleido_hue,
+            message_kaleido_center: a.message.kaleido_center,
+            message_kaleido_smoothness: a.message.kaleido_smoothness,
+            message_exposure: a.message.exposure,
+            message_saturation: a.message.saturation,
+            message_contrast: a.message.contrast,
+            message_bloom_brightness: a.message.bloom_brightness,
+            message_bloom_strength: a.message.bloom_strength,
+            message_bloom_intensity: a.message.bloom_intensity,
+            message_bloom_threshold: a.message.bloom_threshold,
+            message_bloom_radius: a.message.bloom_radius,
+            message_particle_start: a.message.particle_start,
+            message_particle_lifetime: a.message.particle_lifetime,
+            message_particle_count: a.message.particle_count,
+            message_particle_size: a.message.particle_size,
+            message_particle_speed: a.message.particle_speed,
+            message_particle_hide_y: a.message.particle_hide_y,
+            message_particle_hide_smoothness: a.message.particle_hide_smoothness,
+            message_particle_glow: a.message.particle_glow,
+            message_particle_opacity: a.message.particle_opacity,
             render_bg: true,
             render_bg_dim: true,
             solid_bg: None,
@@ -844,8 +1328,8 @@ impl Default for Config {
             block_area_hover_radius: 0.5,
             simplified_block_area: false,
             simplified_block_area_text: false,
-            simplified_block_area_text_color: [1., 0.3765, 0.5804],
-            simplified_block_area_text_pale_color: [1., 1., 1.],
+            simplified_block_area_text_color: hex_color("#FF6094"),
+            simplified_block_area_text_pale_color: hex_color("#FFFFFF"),
             block_area_reuse: false,
             block_area_force_position: false,
             block_area_force_height: 0.2,
@@ -868,18 +1352,55 @@ impl Default for Config {
             water_death_particles: 8.,
             water_sfx_volume: 0.5,
             water_sfx_max: 500.,
-            block_area_color: [0.9, 0.1, 0.1],
-            block_area_normal_color: [0.9, 0.1, 0.1],
+            lava_fall: false,
+            lava_opacity: 0.85,
+            lava_flow_speed: 0.12,
+            lava_blob_size: 0.12,
+            lava_length: 0.35,
+            lava_hp: 1.,
+            lava_burn_delay: 1.,
+            lava_damage: 1.,
+            lava_damage_interval: 1.,
+            lava_death_time: 0.5,
+            lava_death_particles: 8.,
+            lava_sfx_volume: 0.5,
+            lava_sfx_max: 500.,
+            block_area_color: hex_color("#E61A1A"),
+            block_area_normal_color: hex_color("#E61A1A"),
             block_area_alpha: 0.25,
+            block_area_reveal: false,
+            block_area_reveal_cutouts: true,
+            block_area_reveal_outline: true,
+            block_area_reveal_alpha: 0.5,
+            block_area_swap_activation: false,
+            block_area_draw_on_top: false,
+            block_area_ignore_skin: false,
             block_area_density: 2.5,
             block_area_spark: true,
             block_area_noise_blotch: true,
             block_area_displace_strength: 0.15,
+            block_area_color_radius: 1.0,
+            block_area_fill_strength: 0.667,
             block_area_pixel_scale: 6.0,
     block_area_displace_speed: 1.5,
     block_area_noise_radius: 0.48,
     block_area_noise_smoothness: 1.0,
     block_area_edge_noise: 1.0,
+            block_area_edge_opacity: 0.8,
+            block_area_edge_color: Some([1., 0.33018857, 0.33018857]),
+            block_area_glow_intensity: 0.8,
+            block_area_glow_color: Some([1., 0.17924517, 0.17924517]),
+            block_area_shine_speed: 37.9,
+            block_area_shine_brightness: 0.12,
+            block_area_disabled_opacity: 0.4,
+            block_area_color_blur: 0.0,
+            block_area_noise_evo_speed: 0.03,
+            block_area_spark_color: Some([1., 0.28490567, 0.28490567]),
+            block_area_spark_opacity: 5.69,
+            block_area_spark_hue_shift: 0.2,
+            block_area_spark_displace: 2.39,
+            block_area_noise_tint: Some([1., 0., 0.]),
+            block_area_displace_blend: 0.411,
             direct_block_hollow: false,
             block_area_distort: true,
             render_judge_range: false,
@@ -911,6 +1432,18 @@ impl Default for Config {
             fixed_lane_interval: 0.2,
             fixed_lane_hold_length: true,
             fixed_lane_third: false,
+            rotary_chart: false,
+            rotary_chart_speed: 150.,
+            rotary_chart_radius: 0.35,
+            rotary_chart_overlap: true,
+            rotary_chart_offset: 0.06,
+            rotary_chart_arc: true,
+            sweep_chart: false,
+            sweep_chart_speed: 0.55,
+            sweep_chart_safe: 0.28,
+            sweep_chart_window: 0.4,
+            sweep_chart_fade: 0.5,
+            sweep_chart_early_alpha: 1.0,
             chart_mod_replace: false,
             chart_mod_replace_tap: "tap".to_owned(),
             chart_mod_replace_drag: "drag".to_owned(),
@@ -989,5 +1522,15 @@ impl Config {
     #[inline]
     pub fn touch_sim_half(&self) -> Option<f64> {
         (self.touch_sim && self.touch_sim_width > 0.).then(|| self.touch_sim_width as f64)
+    }
+
+    /// 渲染分辨率倍率：低分辨率模式固定 0.5，否则取 `render_scale`（0.25~1.0，1 = 原样）。
+    #[inline]
+    pub fn render_scale_factor(&self) -> f32 {
+        if self.low_resolution_mode {
+            0.5
+        } else {
+            self.render_scale.clamp(0.25, 1.0)
+        }
     }
 }

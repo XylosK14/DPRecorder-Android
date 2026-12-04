@@ -18,6 +18,8 @@
  * 卡片底部没有 action 排，靠 v-dialog 默认的点遮罩关闭（`Esc` 也仍能关）。
  * 开关关着、或所在二级分区关着时，齿轮连同弹窗入口一起不渲染；没有默认插槽（纯开关、没有可配参数）
  * 时也不给齿轮入口。
+ * `inline` 插槽给「行里平时就要显示一个输入框」的三级菜单用（例如「打击特效颜色」：行里平时就是
+ * 「打击特效染色」，齿轮里才放分色开关与四种颜色）；配 `noToggle` 用时齿轮常驻、开关收进弹窗。
  * 弹窗标题**水平居中**，标题前与 body 左侧都没有竖线。
  *
  * `id` 只用于定位/调试，不参与左栏滚动联动。
@@ -25,9 +27,9 @@
 import { computed, onMounted, onUnmounted, ref, useSlots } from 'vue';
 import CfgSwitch from './CfgSwitch.vue';
 
-const props = defineProps<{
-  /** 三级菜单的总开关（即某个配置项，如 aggressiveChart） */
-  modelValue: boolean;
+const props = withDefaults(defineProps<{
+  /** 三级菜单的总开关（即某个配置项，如 aggressiveChart）；`noToggle` 的行可以不传 */
+  modelValue?: boolean;
   /** 标题（已翻译） */
   label: string;
   /** 悬停提示（已翻译）；留空则不加 title */
@@ -45,7 +47,12 @@ const props = defineProps<{
    * 「谱面修改」按勾选的先后落地，这个数字就是这一项的落地次序：1 = 最先落地。
    */
   badge?: number;
-}>();
+  /**
+   * 齿轮弹窗标题**右侧**的附注（不传就没有），例如这一项背后的公式。
+   * 只出现在弹窗标题上，闸门行那边不显示 —— 行里要留空位给齿轮与开关。
+   */
+  suffix?: string;
+}>(), { modelValue: false });
 
 const emit = defineEmits<{
   'update:modelValue': [boolean];
@@ -61,6 +68,14 @@ const dialog = ref(false);
  */
 const slots = useSlots();
 const hasBody = computed(() => !!slots.default);
+
+/**
+ * 齿轮入口是否渲染：开关开着（或 `noToggle`）、所在分区没被禁用、且弹窗里确实有内容。
+ * 带 `inline` 插槽的行（主体是输入框、开关只是附带功能）齿轮常驻，关着也能进弹窗。
+ */
+const gearVisible = computed(
+  () => (props.modelValue || props.noToggle || !!slots.inline) && !props.disabled && hasBody.value,
+);
 
 /**
  * 弹窗宽度 = **内容区宽度的 60%**（一行两个条目，再宽反而空）。
@@ -95,15 +110,30 @@ onUnmounted(() => {
     <div class="phi-submenu__head" :title="tip || undefined">
       <span class="phi-submenu__title">{{ label }}</span>
       <v-spacer></v-spacer>
-      <!-- 序号：谱面修改那九项按勾选的先后落地，齿轮左边这个数字就是落地次序（1 = 最先落地）。
-           只有开着的时候才有序号，所以跟齿轮一样在关着 / 分区关着时不渲染。 -->
-      <span v-if="badge && (modelValue || noToggle) && !disabled" class="phi-submenu__badge">{{ badge }}</span>
-      <!-- 齿轮：打开这个三级菜单的配置弹窗。放在 ✅/❌ 开关**左边**（`noToggle` 时开关不渲染）。
+      <!-- 齿轮：打开这个三级菜单的配置弹窗。有行内控件时贴在输入框**左侧**，
+           没有行内控件时放在 ✅/❌ 开关**左边**（`noToggle` 时开关不渲染）。
            图标 22px、按钮不带 `density`；到开关的间距靠 `.phi-submenu__gear`
            的 `margin-right` 给正边距（不能用负边距去抵消 v-btn 内边距贴紧开关）。
            **没启用就不显示** —— 开关关着、或所在二级分区关着，都没什么可配的。 -->
       <v-btn
-        v-if="(modelValue || noToggle) && !disabled && hasBody"
+        v-if="$slots.inline && gearVisible"
+        class="phi-submenu__gear phi-submenu__gear--inline"
+        icon
+        variant="text"
+        size="small"
+        :title="tip || label"
+        @click="openDialog"
+      >
+        <v-icon size="22">mdi-cog-outline</v-icon>
+      </v-btn>
+      <!-- 行内控件：有些三级菜单的主体就是一个输入框（如「打击特效颜色」的行里平时就显示「打击特效染色」），
+           由父组件塞进这个插槽，占标题右侧、齿轮右侧的宽度。 -->
+      <span v-if="$slots.inline" class="phi-submenu__inline"><slot name="inline"></slot></span>
+      <!-- 序号：谱面修改那九项按勾选的先后落地，齿轮左边这个数字就是落地次序（1 = 最先落地）。
+           只有开着的时候才有序号，所以跟齿轮一样在关着 / 分区关着时不渲染。 -->
+      <span v-if="badge && (modelValue || noToggle) && !disabled" class="phi-submenu__badge">{{ badge }}</span>
+      <v-btn
+        v-if="!$slots.inline && gearVisible"
         class="phi-submenu__gear"
         icon
         variant="text"
@@ -135,6 +165,7 @@ onUnmounted(() => {
       <v-card class="log-card-only-window phi-submenu__dialog">
         <div class="phi-submenu__head phi-submenu__dialog-head">
           <span class="phi-submenu__title">{{ label }}</span>
+          <span v-if="suffix" class="phi-submenu__suffix">{{ suffix }}</span>
         </div>
         <v-card-text class="config-root phi-submenu__dialog-body">
           <slot></slot>
@@ -194,12 +225,22 @@ onUnmounted(() => {
   min-width: 18px;
   height: 18px;
   padding: 0 4px;
-  border-radius: 9px;
+  border-radius: 0;
   background: rgb(255 255 255 / 14%);
   color: var(--phi-static-bluish-00);
   font-size: 12px;
   line-height: 1;
   user-select: none;
+}
+
+/* 行内控件：宽度与普通条目的控件一致（`.cfg-item__control` 的 `flex: 0 0 40%`），
+   靠右对齐；齿轮贴在它左边。 */
+.phi-submenu__inline {
+  flex: 0 1 40%;
+  min-width: 0;
+}
+.phi-submenu__inline :deep(.v-input) {
+  width: 100%;
 }
 
 /* 齿轮按钮：贴在开关左边，中间留出间距（见下面的 `margin-right`）。 */
@@ -212,6 +253,10 @@ onUnmounted(() => {
 }
 .phi-submenu__gear:hover {
   color: var(--phi-static-bluish-00);
+}
+/* 行内控件那一行：齿轮紧跟标题，与标题的间距交给 `.phi-submenu__head` 的 `gap`。 */
+.phi-submenu__gear--inline {
+  margin-right: 0;
 }
 
 /* 弹窗：外观与「配置页的内容区」一致。
@@ -255,6 +300,20 @@ onUnmounted(() => {
 }
 .phi-submenu__dialog-head .phi-submenu__title {
   font-size: 1.5rem;
+}
+/* 标题右侧的附注（例如公式）：比标题小一档、颜色淡一档，不抢标题。
+   标题行里的标题是**居中**的，附注如果参与那道居中就会把标题挤偏，所以这里改成绝对定位、
+   钉在标题行的最右边（右侧留出和标题同样的内边距），标题的居中不受影响。 */
+.phi-submenu__suffix {
+  position: absolute;
+  top: 50%;
+  right: calc(var(--phi-space-3) * 2.2);
+  transform: translateY(-50%);
+  font-size: 1rem;
+  line-height: 1.3;
+  color: var(--phi-label-tertiary);
+  white-space: nowrap;
+  user-select: text;
 }
 .phi-submenu__dialog-body {
   padding: 0 0 var(--phi-space-3);
