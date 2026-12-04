@@ -25,6 +25,8 @@ import { DEFAULT_RENDER_CONFIG, type RenderConfig } from '../model';
 import { chartAnimationFamily } from '../appendant';
 import { formatTimecode, parseTimecode, secondsFromText } from '../timecode';
 import { FAMILIES, type FamilySpec, type FieldSpec } from './families';
+import { isMobilePlatform } from '@/common';
+import { closeFullscreen } from '@/fullscreen';
 
 const { t } = useI18n();
 
@@ -385,6 +387,9 @@ function syncVideo() {
 
 /** 这个窗口没有系统标题栏（见后端 `decorations(false)`），
  *  最小化 / 最大化 / 关闭走标题栏右边那三个按钮 —— 与 DPEditor 同一套做法。 */
+/** 移动端把这个组件挂在独占全屏里：关闭要换成退出全屏，且没有最小化/最大化。 */
+const isMobile = ref(false);
+
 const debugWindow = getCurrentWindow();
 
 /** 上排两栏的宽度比：分隔条拖它，两边都至少留四分之一。拖过的位置存下来，下次开窗口还是这个分法。 */
@@ -447,6 +452,15 @@ function toggleMaximizeWindow() {
 }
 
 function closeWindow() {
+  if (isMobile.value) {
+    // 移动端没有独立窗口：调过参数就先弹保存确认，否则直接退出全屏
+    if (isDirty()) {
+      saveDialog.value = true;
+      return;
+    }
+    closeFullscreen();
+    return;
+  }
   void debugWindow.close();
 }
 
@@ -473,6 +487,10 @@ function isDirty(): boolean {
  * 走 `destroy()` 直接销毁窗口。
  */
 async function closeWindowForReal() {
+  if (isMobile.value) {
+    closeFullscreen();
+    return;
+  }
   await debugWindow.destroy();
 }
 
@@ -1079,6 +1097,7 @@ function applyContext(context: DebugContext) {
 }
 
 onMounted(async () => {
+  isMobile.value = await isMobilePlatform();
   clampShare();
   clampPanel();
   fitAll();
@@ -1184,10 +1203,10 @@ onBeforeUnmount(() => {
       <div class="dbg-head__path" :title="chartPath ?? ''">{{ chartPath }}</div>
 
       <div class="dbg-titlebar__controls">
-        <button class="dbg-winbtn" type="button" :title="t('minimize')" @click="minimizeWindow">
+        <button v-if="!isMobile" class="dbg-winbtn" type="button" :title="t('minimize')" @click="minimizeWindow">
           <i class="mdi mdi-window-minimize"></i>
         </button>
-        <button class="dbg-winbtn" type="button" :title="t('maximize')" @click="toggleMaximizeWindow">
+        <button v-if="!isMobile" class="dbg-winbtn" type="button" :title="t('maximize')" @click="toggleMaximizeWindow">
           <i class="mdi mdi-window-maximize"></i>
         </button>
         <button class="dbg-winbtn dbg-winbtn--close" type="button" :title="t('close')" @click="closeWindow">

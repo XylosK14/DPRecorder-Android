@@ -112,14 +112,20 @@ pub async fn open_debug_window(
     .map_err(InvokeError::from_anyhow)
 }
 
-/// 移动端没有独立调试窗口：保留同名命令以便注册，前端不会调用。
+/// 移动端没有 OS 独立窗口：只把调试上下文记入 DEBUG_CONTEXT，前端 invoke 成功后挂独占全屏，
+/// DebugWindow 启动时用 debug_context 读到。
 #[cfg(mobile)]
 #[tauri::command]
 pub async fn open_debug_window(
     _app: tauri::AppHandle,
-    _path: String,
-    _config: RenderConfig,
+    path: String,
+    config: RenderConfig,
 ) -> Result<(), InvokeError> {
+    let context = DebugContext {
+        path,
+        config: serde_json::to_value(&config).map_err(|err| InvokeError::from_anyhow(err.into()))?,
+    };
+    *DEBUG_CONTEXT.lock().unwrap() = Some(context);
     Ok(())
 }
 

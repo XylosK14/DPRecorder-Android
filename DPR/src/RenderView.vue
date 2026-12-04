@@ -9,6 +9,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { event } from '@tauri-apps/api';
 
 import { toastError, RULES, toast, anyFilter, isString, openExternal } from './common';
+import { enterFullscreen } from './fullscreen';
 import { DEFAULT_APP_CONFIG, DEFAULT_RENDER_CONFIG } from './model';
 import {
   APPENDANT_DOWNLOAD_PASSWORD,
@@ -503,6 +504,7 @@ async function openDebugger() {
     const params = await buildParams();
     if (!params) return;
     await invoke('open_debug_window', { path: params.path, config: params.config });
+    enterFullscreen('debugger');
   } catch (e) {
     toastError(e);
   } finally {

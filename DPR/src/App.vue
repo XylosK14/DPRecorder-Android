@@ -47,6 +47,9 @@ import { toast, openExternal } from './common';
 import { applyPhiTheme } from './design/theme';
 import { sectionGateState } from './config/sectionGate';
 import TaskStrip from './components/TaskStrip.vue';
+import EditorWindow from './editor/EditorWindow.vue';
+import DebugWindow from './debugger/DebugWindow.vue';
+import { fullscreenKind } from './fullscreen';
 import { pickActiveTask, useTasks } from './tasks';
 import { pageReady } from './pageLoad';
 import { PARTS, usePart, type PartId } from './parts';
@@ -710,10 +713,26 @@ onUnmounted(() => {
         </v-card-actions>
       </v-card>
     </v-dialog>
+
+    <!-- 移动端独占全屏：Teleport 到 body 脱离 #app 的缩放，组件按真实视口 100vh 铺满 -->
+    <Teleport to="body">
+      <div v-if="fullscreenKind" class="dpr-fullscreen">
+        <EditorWindow v-if="fullscreenKind === 'editor'" />
+        <DebugWindow v-else-if="fullscreenKind === 'debugger'" />
+      </div>
+    </Teleport>
   </v-app>
 </template>
 
 <style>
+/* 独占全屏：Teleport 到 body，相对真实视口铺满，不参与 #app 的 transform 缩放 */
+.dpr-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 4000;
+  background: #01030b;
+  overflow: hidden;
+}
 /* ============================================================
    外壳：标题栏 + 侧栏 + 内容区
    取值来自 src/design/tokens.css（--phi-*），视觉规格参照 DSH Desktop：

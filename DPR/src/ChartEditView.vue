@@ -8,7 +8,8 @@ import { invoke } from '@tauri-apps/api/core';
 
 import type { ChartInfo, EditorDraft } from '@/model';
 import { finishPageLoad } from '@/pageLoad';
-import { toast, toastError, isMobilePlatform } from '@/common';
+import { toastError } from '@/common';
+import { enterFullscreen } from '@/fullscreen';
 
 import ChartThumb from '@/components/ChartThumb.vue';
 
@@ -106,25 +107,18 @@ async function refresh() {
   }
 }
 
-/** 打开一份草稿：窗口已经开着就换草稿，没开才新建窗口（后端管这个判断） */
+/** 打开一份草稿：后端备好草稿状态（移动端不建窗），前端挂独占全屏 */
 async function openDraft(draft: EditorDraft) {
-  if (await isMobilePlatform()) {
-    toast(t('editor-desktop-only'), 'warning');
-    return;
-  }
   try {
     // `path` 那一项显式给 null：这条命令两种进法（给草稿 id / 给谱面路径），这里走前者
     await invoke('open_editor_window', { path: null, draft: draft.id });
+    enterFullscreen('editor');
   } catch (e) {
     toastError(e);
   }
 }
 
 async function newDraft() {
-  if (await isMobilePlatform()) {
-    toast(t('editor-desktop-only'), 'warning');
-    return;
-  }
   try {
     const draft = (await invoke('create_editor_draft', { name: null })) as EditorDraft;
     await refresh();

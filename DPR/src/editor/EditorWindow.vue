@@ -28,7 +28,8 @@ import type {
   TextNoiseEffect,
 } from '@/model';
 import { MAX_FOLDER_DEPTH, DEFAULT_NOISE_MATERIAL } from '@/model';
-import { toast, toastError } from '@/common';
+import { toast, toastError, isMobilePlatform } from '@/common';
+import { closeFullscreen } from '@/fullscreen';
 import EditorPreview from './EditorPreview.vue';
 import EditorInspector from './EditorInspector.vue';
 import EditorEditBar from './EditorEditBar.vue';
@@ -1279,6 +1280,7 @@ function syncFromPlayer() {
 }
 
 onMounted(async () => {
+  isMobile.value = await isMobilePlatform();
   await boot();
   unlisteners.push(
     (await listen('editor-draft-changed', (event) => void loadDraft(event.payload as string))) as UnlistenFn,
@@ -1319,6 +1321,9 @@ function seek(seconds: number) {
 
 /** 这个窗口没有系统标题栏（见后端建窗时的 `decorations(false)`），
  *  最小化 / 最大化 / 关闭由标题栏右边那三个按钮走这里。 */
+/** 移动端把这个组件挂在独占全屏里：关闭要换成退出全屏，且没有最小化/最大化。 */
+const isMobile = ref(false);
+
 const editorWindow = getCurrentWindow();
 
 // 窗口标题跟着草稿走：任务栏 / Alt+Tab 里能看出正在编哪一份。
@@ -1342,6 +1347,11 @@ function toggleMaximizeWindow() {
 async function closeWindow() {
   // 关之前把攒着的那次改动写掉，别让它随窗口一起丢
   await flushSave();
+  // 移动端没有独立窗口可关：退出全屏覆盖层回到主界面，不能 window.close()（会退出整个 App）
+  if (isMobile.value) {
+    closeFullscreen();
+    return;
+  }
   void editorWindow.close();
 }
 
@@ -1607,10 +1617,10 @@ function onKeydown(event: KeyboardEvent) {
         </v-btn>
       </div>
       <div class="editor-titlebar__controls">
-        <button class="editor-winbtn" type="button" :title="t('minimize')" @click="minimizeWindow">
+        <button v-if="!isMobile" class="editor-winbtn" type="button" :title="t('minimize')" @click="minimizeWindow">
           <i class="mdi mdi-window-minimize"></i>
         </button>
-        <button class="editor-winbtn" type="button" :title="t('maximize')" @click="toggleMaximizeWindow">
+        <button v-if="!isMobile" class="editor-winbtn" type="button" :title="t('maximize')" @click="toggleMaximizeWindow">
           <i class="mdi mdi-window-maximize"></i>
         </button>
         <button class="editor-winbtn editor-winbtn--close" type="button" :title="t('close')" @click="closeWindow">

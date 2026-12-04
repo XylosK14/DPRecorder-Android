@@ -2664,14 +2664,19 @@ async fn open_editor_window(
     .map_err(InvokeError::from_anyhow)
 }
 
-/// 移动端没有独立编辑窗口：保留同名命令以便 invoke_handler 注册，前端不会调用。
+/// 移动端没有 OS 独立窗口：这里只把草稿状态准备好（解析/新建草稿并记入 EDITOR_DRAFT），
+/// 前端 invoke 成功后在同一个 WebView 里挂独占全屏覆盖层，EditorWindow 启动时用 editor_context 读到。
 #[cfg(mobile)]
 #[tauri::command]
 async fn open_editor_window(
     _app: tauri::AppHandle,
-    _path: Option<String>,
-    _draft: Option<String>,
+    path: Option<String>,
+    draft: Option<String>,
 ) -> Result<(), InvokeError> {
+    let id = resolve_editor_draft(path, draft)
+        .await
+        .map_err(InvokeError::from_anyhow)?;
+    *EDITOR_DRAFT.lock().unwrap() = Some(id);
     Ok(())
 }
 
