@@ -19,6 +19,7 @@ import ChartHero from '@/components/ChartHero.vue';
 import PhiGroup from '@/components/PhiGroup.vue';
 import PhiSection from '@/components/PhiSection.vue';
 import { toast, toastError } from '@/common';
+import { pickLocalPaths } from '@/pick';
 import { DEFAULT_RENDER_CONFIG } from '@/model';
 import type { ChartInfo } from '@/model';
 import { finishPageLoad } from '@/pageLoad';
@@ -145,6 +146,21 @@ async function dropPath(path: string) {
     return;
   }
   await probePath(path);
+}
+
+/** 点击导入：弹系统文件选择器，选好后走和拖放完全一样的校验。 */
+async function pickChart() {
+  const paths = await pickLocalPaths({ title: '选择文件' });
+  const path = paths[0];
+  if (path) await dropPath(path);
+}
+
+/** 清空当前选择（ChartHero 的清除按钮）。 */
+function clearChart() {
+  inputPath.value = '';
+  chartInfo.value = null;
+  strategies.value = [];
+  selected.value = -1;
 }
 
 /** 计算候选策略：目标分数按总分换算，交给引擎枚举「漏几颗 / 几颗 Good / 断在哪一段」 */
@@ -290,7 +306,13 @@ onUnmounted(() => {
           :collapsible="!!chartInfo"
         >
           <template #head>
-            <ChartHero :info="chartInfo?.info" :path="inputPath" hide-credits></ChartHero>
+            <ChartHero
+              :info="chartInfo?.info"
+              :path="inputPath"
+              hide-credits
+              @pick="pickChart"
+              @clear="clearChart"
+            ></ChartHero>
           </template>
           <dl v-if="chartInfo" class="sc-info">
             <div>

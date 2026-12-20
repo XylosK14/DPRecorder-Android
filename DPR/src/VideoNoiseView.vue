@@ -27,6 +27,7 @@ import PhiGroup from '@/components/PhiGroup.vue';
 import PhiSection from '@/components/PhiSection.vue';
 import { readChartConfig, withChartConfig } from '@/chartConfig';
 import { toast, toastError } from '@/common';
+import { pickLocalPaths } from '@/pick';
 import { chartModMarker, chartSideOf } from '@/config/chartSide';
 import { DEFAULT_RENDER_CONFIG } from '@/model';
 import type { ChartInfo, RenderConfig } from '@/model';
@@ -289,6 +290,13 @@ async function pickOutputDir() {
   if (typeof picked === 'string') params.value.outputDir = picked;
 }
 
+/** 点击导入视频：弹系统文件选择器，选好后走和拖放完全一样的校验。 */
+async function pickVideo() {
+  const paths = await pickLocalPaths({ title: '选择视频' });
+  const path = paths[0];
+  if (path) await loadVideo(path);
+}
+
 /* ----------------------------- 输出列表 ----------------------------- */
 
 /** 重新列一遍输出目录里的 `.pez`。目录没建、或读失败都当空列表，不打扰用户。 */
@@ -507,7 +515,7 @@ onUnmounted(() => {
       <div class="config-root">
         <!-- 视频横幅：位置与渲染页顶部的曲目信息一致（那里放曲绘，这里放视频信息）。
              左边两行是文件名与路径，四项信息靠右、在横幅里纵向居中。这里只收拖放，没有「选择视频」按钮。 -->
-        <section class="vn-hero" :class="{ 'vn-hero--drop': fileHovering }">
+        <section class="vn-hero" :class="{ 'vn-hero--drop': fileHovering }" role="button" tabindex="0" @click="pickVideo">
           <template v-if="meta">
             <span class="vn-hero__name" :title="videoPath">{{ videoName }}</span>
             <span class="vn-hero__path" :title="videoPath">{{ videoPath }}</span>
@@ -710,6 +718,7 @@ onUnmounted(() => {
   background: var(--phi-bg-layer-2);
   padding: var(--phi-space-3) var(--phi-space-5);
   overflow: hidden;
+  cursor: pointer;
 }
 
 .vn-hero--drop {

@@ -46,3 +46,22 @@ async function toLocalPath(picked: string): Promise<string> {
     throw e;
   }
 }
+
+/** 通用点击选择：弹系统文件/目录选择器，把选中项（可多个）转成后端能打开的本地路径；取消返回空数组。 */
+export async function pickLocalPaths(options?: {
+  multiple?: boolean;
+  directory?: boolean;
+  title?: string;
+  filters?: Array<{ name: string; extensions: string[] }>;
+}): Promise<string[]> {
+  const { multiple = false, directory = false, title, filters } = options ?? {};
+  const picked = await dialog.open({ multiple, directory, title, filters });
+  if (!picked) return [];
+  const list = Array.isArray(picked) ? picked : [picked];
+  const out: string[] = [];
+  for (const item of list) {
+    if (typeof item !== 'string') continue;
+    out.push(await toLocalPath(item));
+  }
+  return out;
+}

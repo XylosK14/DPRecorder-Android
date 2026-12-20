@@ -9,7 +9,7 @@ import { useStorage } from '@vueuse/core';
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { pickLocalPaths } from '@/pick';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 
@@ -971,13 +971,14 @@ const IMPORT_FILTERS = [
 /** 导入素材（选文件）：只记路径、不复制文件；混进认不出的文件时后端会跳过它们。 */
 async function importMedia() {
   try {
-    const picked = await openDialog({
+    // 走通用点击选择：安卓 content:// 会先转成本地路径，后端才能打开
+    const paths = await pickLocalPaths({
       multiple: true,
       title: t('editor-import-file'),
       filters: IMPORT_FILTERS,
     });
-    if (!picked) return;
-    await addMedia(Array.isArray(picked) ? picked : [picked]);
+    if (paths.length === 0) return;
+    await addMedia(paths);
   } catch (e) {
     toastError(e);
   }
@@ -993,18 +994,18 @@ async function importMedia() {
  */
 async function importFolder() {
   try {
-    const picked = await openDialog({
+    const picked = await pickLocalPaths({
       directory: true,
-      multiple: false,
       title: t('editor-import-folder'),
     });
-    if (!picked || Array.isArray(picked)) return;
-    const found = (await invoke('import_editor_media_dir', { dir: picked })) as MediaInDir[];
+    const dir = picked[0];
+    if (!dir) return;
+    const found = (await invoke('import_editor_media_dir', { dir })) as MediaInDir[];
     if (found.length === 0) {
       toastError(t('editor-add-folder-empty'));
       return;
     }
-    const root = newFolder(folderNameOf(picked), null);
+    const root = newFolder(folderNameOf(dir), null);
     const { folders, items } = importTree(found, root);
     // 整个文件夹都已经在库里了：什么都没变，不用多建一层同名文件夹
     if (items.length === 0) return;

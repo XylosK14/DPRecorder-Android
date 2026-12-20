@@ -22,6 +22,7 @@ import ChartHero from '@/components/ChartHero.vue';
 import PhiGroup from '@/components/PhiGroup.vue';
 import PhiSection from '@/components/PhiSection.vue';
 import { toast, toastError } from '@/common';
+import { pickLocalPaths } from '@/pick';
 import { DEFAULT_RENDER_CONFIG } from '@/model';
 import type { ChartInfo } from '@/model';
 import { finishPageLoad } from '@/pageLoad';
@@ -173,6 +174,20 @@ async function dropPath(path: string) {
   await probePath(path);
 }
 
+/** 点击导入：弹系统文件选择器，选好后走和拖放完全一样的校验。 */
+async function pickChart() {
+  const paths = await pickLocalPaths({ title: '选择文件' });
+  const path = paths[0];
+  if (path) await dropPath(path);
+}
+
+/** 清空当前选择（ChartHero 的清除按钮）。 */
+function clearChart() {
+  inputPath.value = '';
+  probe.value = null;
+  selected.value = 0;
+}
+
 async function convert() {
   if (!probe.value) return;
   converting.value = true;
@@ -304,7 +319,13 @@ onUnmounted(() => {
           :collapsible="!!chart"
         >
           <template #head>
-            <ChartHero :info="heroInfo" :path="inputPath" :asset-path="assetRoot"></ChartHero>
+            <ChartHero
+              :info="heroInfo"
+              :path="inputPath"
+              :asset-path="assetRoot"
+              @pick="pickChart"
+              @clear="clearChart"
+            ></ChartHero>
           </template>
           <v-table v-if="probe?.charts.length" class="md-table" density="compact">
             <thead>
