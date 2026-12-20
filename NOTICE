@@ -47,3 +47,16 @@ Phi-Recorder 的作者 **HLMC**、**Mivik**；Phira 与 phira-render 的 **TeamF
 ## 6. 非官方声明
 
 DPRecorder 是第三方非官方工具，与 **Pigeon Games**（Phigros）、**TeamFlos**（Phira）、**Mojang AB / Microsoft** 均无任何隶属、授权或赞助关系；相关游戏名与商标归各自权利人。
+
+## 7. 本 fork（DPRecorder-Android）的说明
+
+本仓库是 [DaogeMM/DPRecorder](https://github.com/DaogeMM/DPRecorder) 的安卓移植 fork，
+以同样的 **GPL-3.0** 发布，源码保持公开。移植与后续维护由 **XylosK14** 完成：
+
+- 安卓交叉编译链与打包（Rust nightly + NDK 27 + 内置 FFmpeg）；
+- 主进程内离屏渲染（macroquad → glReadPixels → libx264 → MP4），替代桌面端的子进程渲染；
+- `third_party/miniquad` 的安卓 EGL 修补（去掉进程级 `eglTerminate`，修复二次渲染闪退）；
+- 编辑器 / 调试器改为独占全屏覆盖层，所有导入入口补充点击选择；
+- 前台服务保活、界面缩放与系统栏避让。
+
+上游的 AI 生成声明（第 1 节）、代码谱系（第 2 节）与素材归属（第 4 节）对本 fork 同样成立。

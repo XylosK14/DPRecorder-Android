@@ -23,8 +23,8 @@ members = [
 [workspace.package]
 version = "1.3.0"
 license = "GPL-3.0-only"
-authors = ["HLMC", "Mivik", "DaogeMM"]
-repository = "https://github.com/DaogeMM/DPRecorder"
+authors = ["HLMC", "Mivik", "DaogeMM", "XylosK14"]
+repository = "https://github.com/XylosK14/DPRecorder-Android"
 
 # DPR 那份 release 配置：member 里的 profile 会被 cargo 忽略，必须放根上
 [profile.release]
