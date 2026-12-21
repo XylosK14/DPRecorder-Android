@@ -259,6 +259,8 @@ export interface RenderConfig {
 
   renderLine: boolean;
   renderLineExtra: boolean;
+  /** 「判定线编号」：每条判定线正上方画一个白色编号（谱面里的判定线索引，从 0 开始；默认关） */
+  judgeLineNumber: boolean;
   hideNotesOnNegativeLineAlpha: boolean;
   renderNote: boolean;
   /** 「噪域按键」：按键改用噪域材质渲染（默认关） */

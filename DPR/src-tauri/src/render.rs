@@ -264,6 +264,9 @@ pub struct RenderConfig {
 
     pub render_line: bool,
     pub render_line_extra: bool,
+    /// 「判定线编号」：每条判定线正上方画一个白色编号（谱面里的判定线索引，从 0 开始）。
+    /// `to_config()` 把它透传成 `dps::config::Config::judge_line_number`。
+    pub judge_line_number: bool,
     pub hide_notes_on_negative_line_alpha: bool,
     pub render_note: bool,
     /// 「噪域按键」：按键本体改用噪域材质渲染（把每个按键的矩形交给噪域那一趟）。
@@ -1095,6 +1098,7 @@ impl Default for RenderConfig {
 
             render_line: true,
             render_line_extra: true,
+            judge_line_number: false,
             hide_notes_on_negative_line_alpha: true,
             render_note: true,
             noise_note: false,

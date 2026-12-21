@@ -870,6 +870,33 @@ impl JudgeLine {
                     });
                 });
             }
+
+            // 「判定线编号」：每条判定线正上方一个白色编号（谱面里的判定线索引，从 0 开始）。
+            // 与「判定线调试」走同一套 label 通路（`line_debug_labels`，屏幕空间最后统一画），
+            // 所以位置 / 旋转 / 缩放都与判定线本体严格一致；只是内容固定成编号、颜色固定成白。
+            // 贴图 / gif / 文字 / 画笔判定线只受「其他判定线」那道开关管，线段判定线受 `render_line` 管。
+            if res.config.judge_line_number && !res.pending_tint.get() {
+                let visible = match &self.kind {
+                    JudgeLineKind::Normal => res.config.render_line,
+                    _ => res.config.render_line_extra,
+                };
+                if visible {
+                    // 字号按这条判定线自己的半长算（长线字大、短线字小），再夹一个上下限，
+                    // 免得谱面里极端长度（很长 / 很短）的判定线把编号画成巨无霸或者看不见。
+                    let half = self.length.unwrap_or(res.info.line_length).abs();
+                    let size = (half * 0.18).clamp(0.3, 2.0);
+                    res.with_model(Matrix::identity().append_nonuniform_scaling(&Vector::new(1.0, -1.0)), |res| {
+                        res.apply_model(|res| {
+                            res.line_debug_labels.push(super::resource::LineDebugLabel {
+                                text: format!("{}", id),
+                                model: *res.model_stack.last().unwrap(),
+                                size,
+                                color: Color::new(1., 1., 1., parse_alpha(alpha.max(0.0), res.alpha, 0.15, true)),
+                            });
+                        });
+                    });
+                }
+            }
         });
     }
 }

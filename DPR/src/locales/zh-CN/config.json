@@ -407,6 +407,8 @@
   "hide-notes-on-negative-line-alpha": "隐藏负透明度判定线 Note",
   "hide-notes-on-negative-line-alpha-tip": "负透明度判定线不画按键",
   "render-line-extra-tips": "绘制文字 / 图片 / GIF 判定线",
+  "judge-line-number": "判定线编号",
+  "judge-line-number-tip": "每条判定线上方显示白色编号（谱面里的判定线索引，从 0 开始）",
   "render-note": "按键",
   "render-note-tip": "关掉后不画按键",
   "noise-note": "噪域按键",

@@ -218,7 +218,7 @@ const {
   playerAvatar, playerName, playerRks, sampleCount, speed, volumeMusic, volumeSfx, musicLeftGain, musicRightGain, sfxLeftGain, sfxRightGain, separateTracks, stereoHit, watermark,
   notecolor, rrHitFxColor, rrHitFxScale, rrHitFxSpeed, hitcolor, linecolor, roman, chinese, combo, difficulty, judgeOffset, forceLimit,
   limitThreshold,
-  loudnessEqualization, audioMixOptimization, fileNameFormat, renderLine, renderLineExtra, hideNotesOnNegativeLineAlpha,
+  loudnessEqualization, audioMixOptimization, fileNameFormat, renderLine, renderLineExtra, judgeLineNumber, hideNotesOnNegativeLineAlpha,
   renderNote, noiseNote, noiseNoteTint, noiseLine, noiseLineTint, renderDoubleHint, renderPendingNote, pendingNoteColor, renderUiPause, renderUiName, renderUiLevel, renderUiDifficulty,
   renderUiScore, renderUiCombo, renderUiBar, renderUiMilthm, flipChart, flipUi, mirrorAngle, renderBg, renderBgDim, solidBg, backgroundDim,
   // 谱面侧渲染参数：它们与谱面信息（ChartInfo）同名，`RenderView.buildParams()` 会并进 info，
@@ -1124,6 +1124,7 @@ defineExpose({
       <PhiSection id="sec-chart-line" :title="t('title.judge-line')" v-model:gate="renderLine">
         <div class="cfg-grid">
           <CfgSwitch field="renderLineExtra" v-model="renderLineExtra" />
+          <CfgSwitch field="judgeLineNumber" v-model="judgeLineNumber" />
           <CfgField field="linecolor"><v-textarea density="compact" hide-details="auto" rows="1" auto-grow :disabled="!renderLine" v-model="linecolor" :rules="[RULES.hexColorOptional]"></v-textarea></CfgField>
           <CfgField :label="t('chart-debug-line')"><v-text-field density="compact" hide-details="auto" type="number" :disabled="!renderLine" :title="t('chart-debug-line-tip')" :rules="[RULES.notEmpty, RULES.positiveOrZero]" :model-value="String(chartDebugLine)" @update:model-value="(v: string) => { const n = parseFloat(v); if (Number.isFinite(n)) chartDebugLine = n; }" :append-inner-icon="chartDebugLine > 0 ? 'mdi-cog-outline' : undefined" @click:append-inner="openDebugLineDialog"></v-text-field></CfgField>
           <!-- 「判定线长度」与谱面信息同名，也是配置项 -->

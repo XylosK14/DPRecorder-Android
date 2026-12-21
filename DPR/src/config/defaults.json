@@ -103,6 +103,7 @@
   "fileNameFormat": "%date% %time% %file%",
   "renderLine": true,
   "renderLineExtra": true,
+  "judgeLineNumber": false,
   "hideNotesOnNegativeLineAlpha": true,
   "renderNote": true,
   "noiseNote": false,

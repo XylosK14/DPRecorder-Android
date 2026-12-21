@@ -592,14 +592,17 @@ const stripWidth = useStorage<number>('TaskStrip.width', STRIP_WIDTH_DEFAULT);
 // 技术版本仍在 `DPR/src-tauri/Cargo.toml` 的 `package.version`（cargo / npm / tauri
 // 与安装包都要求 semver），只是界面上不再露出。
 
-// 仓库地址（与 `Cargo.toml` 的 `repository` 字段一致）。三个文件链接都走默认分支 main。
-const REPO_URL = 'https://github.com/DaogeMM/DPRecorder';
+// 本仓库（安卓 fork）地址；LICENSE / LICENSES / NOTICE 三个文件链接都跟着它走，默认分支 main。
+const REPO_URL = 'https://github.com/XylosK14/DPRecorder-Android';
 const LICENSE_URL = `${REPO_URL}/blob/main/LICENSE`;
 const LICENSES_URL = `${REPO_URL}/tree/main/LICENSES`;
 const NOTICE_URL = `${REPO_URL}/blob/main/NOTICE`;
-// 作者 B 站空间（https://space.bilibili.com/521730845）
-// —— 贴在「关于」页脚那排入口的最后。
-const BILIBILI_URL = 'https://space.bilibili.com/521730845';
+/** 上游桌面版仓库（原作者 DaogeMM） */
+const UPSTREAM_REPO_URL = 'https://github.com/DaogeMM/DPRecorder';
+// 移植者 XylosK14 的 B 站主页（短链）
+const BILIBILI_URL = 'https://b23.tv/ekyqc6k';
+// 原作者 DaogeMM（咕的岛鸽）的 B 站空间
+const AUTHOR_BILIBILI_URL = 'https://space.bilibili.com/521730845';
 
 /** 「引用项目」清单，逐条对照仓库根的 `NOTICE` 第 1 节（描述文字走 locale 的 `about-proj-*`） */
 const upstreamProjects = [
@@ -777,6 +780,32 @@ const forkedDeps = [
 
           <PhiGroup id="grp-about" :title="t('about')" plain>
             <div class="cfg-grid">
+              <!-- 作者：移植者在上，原作者在下；各自带 GitHub / Bilibili 入口 -->
+              <CfgField :label="t('about-author-label')" full>
+                <div class="about-authors">
+                  <div class="about-author-row">
+                    <span class="about-author-name">XylosK14</span>
+                    <span class="about-author-role">{{ t('about-role-android') }}</span>
+                    <button type="button" class="about-link" @click="openExternal(REPO_URL)">
+                      <v-icon size="14" class="about-link-icon">mdi-github</v-icon>{{ t('open-repo') }}
+                    </button>
+                    <button type="button" class="about-link" @click="openExternal(BILIBILI_URL)">
+                      <v-icon size="14" class="about-link-icon">mdi-television-classic</v-icon>{{ t('open-bilibili') }}
+                    </button>
+                  </div>
+                  <div class="about-author-row">
+                    <span class="about-author-name">DaogeMM</span>
+                    <span class="about-author-role">{{ t('about-role-original') }}</span>
+                    <button type="button" class="about-link" @click="openExternal(UPSTREAM_REPO_URL)">
+                      <v-icon size="14" class="about-link-icon">mdi-github</v-icon>{{ t('open-upstream-repo') }}
+                    </button>
+                    <button type="button" class="about-link" @click="openExternal(AUTHOR_BILIBILI_URL)">
+                      <v-icon size="14" class="about-link-icon">mdi-television-classic</v-icon>{{ t('open-bilibili') }}
+                    </button>
+                  </div>
+                </div>
+              </CfgField>
+
               <CfgField :label="t('about-thanks-label')" full>
                 <p class="about-text">{{ t('about-thanks') }}</p>
               </CfgField>
@@ -818,6 +847,9 @@ const forkedDeps = [
             <div class="about-footer">
               <div class="about-footer__facts">
                 <span class="about-value">{{ t('about-author') }}</span>
+              </div>
+              <div class="about-footer__facts about-footer__facts--sub">
+                <span class="about-value">{{ t('about-author-upstream') }}</span>
               </div>
 
               <div class="about-buttons about-buttons--center">
@@ -989,6 +1021,38 @@ const forkedDeps = [
    字号由 `.about-footer__facts` 统一给（1.15rem）。 */
 .about-value {
   color: var(--phi-label-secondary);
+}
+
+/* 页脚第二行（原作者）：比上面那行小一号、暗一档，形成「移植者在上、原作者在下」的层次。 */
+.about-footer__facts--sub {
+  font-size: 0.95rem;
+}
+.about-footer__facts--sub .about-value {
+  color: var(--phi-label-caption);
+}
+
+/* 作者条目：一行一个，名字 → 身份 → GitHub / Bilibili 入口 */
+.about-authors {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--phi-space-2);
+}
+.about-author-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--phi-space-2) var(--phi-space-3);
+}
+.about-author-name {
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--phi-label-primary);
+}
+.about-author-role {
+  font-size: 0.85rem;
+  color: var(--phi-label-caption);
 }
 
 /* 下面这组是「引用项目 / 上游 fork」两段清单用的。

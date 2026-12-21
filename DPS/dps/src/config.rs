@@ -234,6 +234,11 @@ pub struct Config {
 
     pub render_line: bool,
     pub render_line_extra: bool,
+    /// 「判定线编号」：每条判定线的正上方画一个白色编号（谱面里的判定线索引，从 0 开始）。
+    ///
+    /// 只借用「判定线调试」那条 label 通路（`line_debug_labels`）画字，与调试文本互不影响：
+    /// 调试字号为 0 时编号照样出现。跟着「判定线」/「其他判定线」两个开关走，关掉就不画。
+    pub judge_line_number: bool,
     /// 「判定线粗细倍率」：线段判定线（`render_line` 的普通判定线）的粗细乘上这个值。
     /// 1.0 = 皮肤原样，0.5 = 一半粗，2.0 = 两倍粗；贴图 / gif / 文字 / 画笔判定线不受影响。
     pub line_thickness_scale: f32,
@@ -1165,6 +1170,7 @@ impl Default for Config {
 
             render_line: true,
             render_line_extra: true,
+            judge_line_number: false,
             line_thickness_scale: 1.0,
     line_alpha: 1.0,
             hide_notes_on_negative_line_alpha: true,
