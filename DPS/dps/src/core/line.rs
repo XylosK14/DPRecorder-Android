@@ -872,9 +872,17 @@ impl JudgeLine {
             }
 
             // 「判定线编号」：每条判定线正上方一个白色编号（谱面里的判定线索引，从 0 开始）。
-            // 与「判定线调试」走同一套 label 通路（`line_debug_labels`，屏幕空间最后统一画），
-            // 所以位置 / 旋转 / 缩放都与判定线本体严格一致；只是内容固定成编号、颜色固定成白。
-            // 贴图 / gif / 文字 / 画笔判定线只受「其他判定线」那道开关管，线段判定线受 `render_line` 管。
+            //
+            // 不能直接套「判定线调试」那套写法（把整条线的模型矩阵连同一个 y 镜像一起用）：
+            // 那样字身会从锚点往判定线另一侧长，看着像「编号跑到线下面去了」，而且线的缩放 /
+            // 倾斜会一并作用到字上，倾斜角看着也不对。
+            //
+            // 这里改成在**视图空间**里自己拼矩阵，只保留「平移 + 一次 y 取反」：
+            //   · 取这条线这一帧的锚点（模型矩阵作用于局部原点），再沿屏幕上方（视图 +y，
+            //     相机 y 是反的，所以视图 +y 就是屏幕上）抬高 `size * 1.6`；
+            //   · 编号永远是水平的、正着写的，不跟判定线一起转 —— 判定线怎么歪，数字都横着，
+            //     一眼能对上「这条线的编号是多少」；
+            //   · y 取反只负责把被相机镜像的字翻回正的，不改变位置。
             if res.config.judge_line_number && !res.pending_tint.get() {
                 let visible = match &self.kind {
                     JudgeLineKind::Normal => res.config.render_line,
@@ -885,15 +893,14 @@ impl JudgeLine {
                     // 免得谱面里极端长度（很长 / 很短）的判定线把编号画成巨无霸或者看不见。
                     let half = self.length.unwrap_or(res.info.line_length).abs();
                     let size = (half * 0.18).clamp(0.3, 2.0);
-                    res.with_model(Matrix::identity().append_nonuniform_scaling(&Vector::new(1.0, -1.0)), |res| {
-                        res.apply_model(|res| {
-                            res.line_debug_labels.push(super::resource::LineDebugLabel {
-                                text: format!("{}", id),
-                                model: *res.model_stack.last().unwrap(),
-                                size,
-                                color: Color::new(1., 1., 1., parse_alpha(alpha.max(0.0), res.alpha, 0.15, true)),
-                            });
-                        });
+                    let center = res.model_stack.last().unwrap().transform_point(&Point::new(0., 0.));
+                    let label_model = Matrix::new_translation(&Vector::new(center.x, center.y + size * 1.6))
+                        * Matrix::new_nonuniform_scaling(&Vector::new(1., -1.));
+                    res.line_debug_labels.push(super::resource::LineDebugLabel {
+                        text: format!("{}", id),
+                        model: label_model,
+                        size,
+                        color: Color::new(1., 1., 1., parse_alpha(alpha.max(0.0), res.alpha, 0.15, true)),
                     });
                 }
             }
