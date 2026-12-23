@@ -834,12 +834,6 @@ const PERFORMANCE = {
   renderLineExtra: {
     tip: 'render-line-extra-tips',
     enabled: (ui) => ui.renderLine, widget: 'checkbox' },
-  // 「判定线编号」：每条判定线正上方一个白色编号（谱面里的判定线索引，从 0 开始）。
-  // 只在「判定线」开着时有意义，所以跟 `renderLineExtra` 一样挂 `renderLine` 这道闸门；
-  // 字号由引擎按判定线长度自己算，这里没有可调的数值。
-  judgeLineNumber: {
-    tip: 'judge-line-number-tip',
-    enabled: (ui) => ui.renderLine, widget: 'checkbox' },
   hideNotesOnNegativeLineAlpha: {
     enabled: (ui) => ui.renderNote, widget: 'checkbox' },
   renderExtra: {
