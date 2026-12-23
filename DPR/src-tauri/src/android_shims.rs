@@ -101,7 +101,11 @@ pub extern "C" fn iconv(
 /// Activity（Tauri 用自己的 WryActivity，渲染只在 headless 进程里走 `Window::from_config`），
 /// 但这个未定义符号会让整个 `libdpr_lib.so` 在 dlopen 时直接失败，所以给个空实现。
 #[no_mangle]
-pub extern "C" fn quad_main() {}
+pub extern "C" fn quad_main() {
+    // 游玩 / 预览窗口是 :play 进程里的独立 Activity：参数由 PlayBridge 放好，
+    // 这里在 UI 线程上把 GL 窗口拉起来（没请求时直接返回，不给 Tauri 主进程添乱）。
+    crate::play_window::run_pending();
+}
 
 /// 只是让上面那个函数指针类型有个落点，避免 unused 警告。
 #[allow(dead_code)]

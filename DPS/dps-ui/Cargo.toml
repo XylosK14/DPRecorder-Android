@@ -19,6 +19,10 @@ play = []
 event_debug = []
 
 [dependencies]
+# TLS：reqwest 只带协议栈（`rustls-no-provider`），加密后端由这里指定 `ring`
+# （纯 Rust，安卓交叉编译最省事，不用 cmake、也不用现场编 OpenSSL）。
+# 安装 provider 见 `src/client.rs`。
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 anyhow = "1.0"
 arc-swap = "1.6.0"
 base64 = "0.22.1"
@@ -46,7 +50,10 @@ pollster = "0.2.5"
 dps = { path = "../dps" }
 rand = "0.9.2"
 regex = "1.7.0"
-reqwest = { version = "0.13.2", default-features = false, features = ["json", "stream", "gzip", "charset", "http2", "system-proxy", "native-tls", "query"] }
+# TLS 用 rustls 而不是 native-tls：安卓上没有系统 OpenSSL，native-tls 会把
+# openssl-src 拖进来在本机现场交叉编译一整份 OpenSSL（慢且容易失败）。
+# rustls 是纯 Rust，交叉编译零成本；桌面端行为不变。
+reqwest = { version = "0.13.2", default-features = false, features = ["json", "stream", "gzip", "charset", "http2", "system-proxy", "rustls-no-provider", "query"] }
 serde = { version = "*", features = ["derive"] }
 serde_json = "*"
 serde_yaml = "0.9.33"
@@ -68,7 +75,6 @@ logos = "0.13.0"
 ndk-sys = "0.2"
 ndk-context = "0.1"
 sasa = { git = "https://github.com/Mivik/sasa", default-features = false, features = ["oboe"] }
-openssl = { version = "*", features = ["vendored"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 sasa = { git = "https://github.com/Mivik/sasa" }

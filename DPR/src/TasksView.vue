@@ -11,7 +11,7 @@ import { openPath } from '@tauri-apps/plugin-opener';
 import * as dialog from '@tauri-apps/plugin-dialog';
 
 import moment from 'moment';
-import { toast, toastError } from './common';
+import { openExternal, toast, toastError } from './common';
 
 import router from './router';
 import { AnsiUp } from 'ansi_up';
@@ -145,13 +145,13 @@ function removeSelectTask() {
 const cancelDialog = ref(false);
 /** 这一次要取消的任务 id（单条取消时只有一个） */
 const cancelIds = ref<number[]>([]);
-/** 与 `cancelIds` 一一对应的输出路径，只在用户选择「取消并移除文件」时用得上 */
-const cancelOutputs = ref<string[]>([]);
+/** 与 `cancelIds` 一一对应的输出路径与类型，只在用户选择「取消并移除文件」时用得上 */
+const cancelOutputs = ref<{ path: string; frames: boolean }[]>([]);
 
 async function cancelTasks(targets: Task[]) {
   if (!targets.length) return;
   cancelIds.value = targets.map((task) => task.id);
-  cancelOutputs.value = targets.map((task) => task.output);
+  cancelOutputs.value = targets.map((task) => ({ path: task.output, frames: task.kind === 'frames' }));
   if (!targets.some((task) => RUNNING_STATES.includes(task.status.type))) {
     await doCancel(false);
     return;
@@ -169,9 +169,10 @@ async function doCancel(removeFiles: boolean) {
     });
   }
   if (removeFiles) {
-    for (const path of outputs) {
+    for (const { path, frames } of outputs) {
       if (!path) continue; // 还没算出输出路径的任务没有文件可删
-      await invoke('delete_file', { path }).catch((e) => {
+      // 逐帧导出产出的是目录，普通渲染产出的是单个视频文件
+      await invoke(frames ? 'delete_path' : 'delete_file', { path }).catch((e) => {
         toastError(e);
       });
     }
@@ -549,9 +550,12 @@ const outputDialogMessage = ref('');
 const outputDialogRaw = ref('');
 const filteredOutputDialogMessage = ref('');
 const outputDialogName = ref('');
+// 面板对应的任务：失败时「删除残缺输出」要用它的路径
+const outputDialogTask = ref<Task | null>(null);
 
-function openOutputDialog(output: string, name: string = '') {
+function openOutputDialog(output: string, name: string = '', task: Task | null = null) {
   outputDialogName.value = name;
+  outputDialogTask.value = task;
   outputDialogRaw.value = output;
   outputDialogMessage.value = ansi.ansi_to_html(output);
   filteredOutputDialogMessage.value = outputDialogMessage.value;
@@ -588,7 +592,109 @@ async function exportOutput() {
 }
 
 const filterItems: string[] = ["INFO", "DEBUG", "WARN", "ERROR", "! INFO", "! DEBUG", "! WARN", "! ERROR"];
+
+// 面板上的过滤关键字：带 `!` 的是排除，没带的是只保留
 const filter: Ref<string[]> = ref([]);
+
+/** 与后端 `common::strip_ansi` 同一套匹配：颜色码只用于面板显示，复制出去时要剥掉。 */
+function stripAnsi(text: string): string {
+  return text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+}
+
+/** 复制「输出」面板里的文字：用户报错时直接贴给作者。 */
+async function copyOutput() {
+  const text = stripAnsi(outputDialogRaw.value);
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(t('copy-output-success'), 'success');
+    return;
+  } catch {
+    // 剪贴板 API 在非安全上下文 / 权限被拒时不可用，退回选中复制的老办法
+  }
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.style.position = 'fixed';
+  area.style.left = '-9999px';
+  document.body.appendChild(area);
+  area.select();
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {
+    ok = false;
+  }
+  area.remove();
+  if (ok) toast(t('copy-output-success'), 'success');
+  else toastError(t('copy-output-failed'));
+}
+
+/** 反馈包正在打包（zip 里要读日志，大日志文件要几百毫秒）。 */
+const exportingFeedback = ref(false);
+
+/** 把这台机器的现场打成压缩包：最近一份失败报告 + 最近一天日志 + 配置。
+ *  报错时让用户一条条找、一条条贴多半凑不齐，打包是最省事的。 */
+async function exportFeedback() {
+  exportingFeedback.value = true;
+  try {
+    const bundle = await invoke<{ path: string; dir: string }>('export_feedback_bundle');
+    // 顺手把日志目录打开，用户要做的只是把它拖进 issue
+    await invoke('open_dir', { path: bundle.dir }).catch(() => {});
+    toast(t('feedback-saved', { path: bundle.path }), 'success');
+  } catch (e) {
+    toastError(e);
+  } finally {
+    exportingFeedback.value = false;
+  }
+}
+
+/** 打开 GitHub 新建 issue 页：标题与一小段失败摘要预填好，剩下的让用户拖反馈包进去。 */
+async function openIssuePage() {
+  const summary = stripAnsi(outputDialogRaw.value)
+    .split(/\r?\n/)
+    .slice(0, 30)
+    .join('\n')
+    .slice(0, 1500);
+  const body = [
+    '请把「打包反馈」生成的 dpr-feedback-*.zip 拖进这里，再简单说一下当时在做什么。',
+    '',
+    '## 失败摘要',
+    '```',
+    summary,
+    '```',
+  ].join('\n');
+  const title = `[Bug] 渲染失败：${outputDialogName.value || '未知任务'}`;
+  const url = `https://github.com/DaogeMM/DPRecorder/issues/new?title=${encodeURIComponent(title)}&body=${encodeURIComponent(body)}`;
+  await Promise.resolve(openExternal(url)).catch(toastError);
+}
+
+/** 删掉失败 / 取消时留在输出目录里的残缺视频（不完整的 mp4 拿去发布很危险）。 */
+async function deletePartialOutput() {
+  const task = outputDialogTask.value;
+  if (!task) return;
+  try {
+    // 逐帧导出产出的是目录，普通渲染产出的是单个视频文件
+    await invoke(task.kind === 'frames' ? 'delete_path' : 'delete_file', { path: task.output });
+    toast(t('delete-output-done'), 'success');
+    // 列表里的路径已经失效，刷新一次让界面与磁盘对上
+    await refreshTasks();
+  } catch (e) {
+    toastError(e);
+  }
+}
+
+/** 重渲一条任务：沿用它的谱面与配置重新排进队列（渲染器支持覆盖写，不用先清旧文件）。 */
+async function retryTask(task: Task) {
+  try {
+    // 逐帧导出与成片渲染各走各的排队入口，重试时沿用原任务的类型
+    await invoke(task.kind === 'frames' ? 'export_frames' : 'post_render', {
+      params: { path: task.path, info: task.info, config: task.config },
+    });
+    await refreshTasks();
+    toast(t('retry-added'), 'success');
+  } catch (e) {
+    toastError(e);
+  }
+}
 
 function filterText(
   rawText: string,
@@ -781,6 +887,9 @@ function coverUrl(task: Task) {
               </div>
               <div class="task-row__text">
                 <span class="task-row__name">{{ item.name }}</span>
+                <span class="task-row__kind" :class="{ 'task-row__kind--frames': item.kind === 'frames' }">
+                  {{ t(`kind.${item.kind}`) }}
+                </span>
                 <span v-if="diffBadge(item.info)" class="task-row__diff">
                   <span class="task-row__diff-tier">{{ diffTier(item.info) }}</span>
                   <span v-if="diffTier(item.info) && diffLvl(item.info)" class="task-row__diff-lvl">Lv.{{ diffLvl(item.info) }}</span>
@@ -872,6 +981,13 @@ function coverUrl(task: Task) {
                         icon="mdi-cancel"></v-btn>
                     </template>
                     <template v-else-if="['failed', 'canceled'].includes(item.status.type)">
+                      <!-- 失败重试：沿用这条任务的谱面与配置再排一次，不用回渲染页重新点 -->
+                      <v-btn
+                        variant="flat"
+                        @click="retryTask(item)"
+                        :title="t('retry')"
+                        icon="mdi-reload"
+                        class="hover-scale btn"></v-btn>
                       <v-btn
                         variant="flat"
                         @click="openRemoveDialog([item.id])"
@@ -883,7 +999,7 @@ function coverUrl(task: Task) {
                         prepend-icon="mdi-alert-circle-outline"
                         @click="() => {
                             if (item.status.type === 'failed' || item.status.type === 'canceled') {
-                              openOutputDialog(item.status.output, item.name);
+                              openOutputDialog(item.status.output, item.name, item);
                             }
                           }"
                         @contextmenu="openRemoveDialog([item.id])"
@@ -893,6 +1009,14 @@ function coverUrl(task: Task) {
                     </template>
                     <template v-else-if="item.status.type === 'done'">
                       <v-btn
+                        v-if="item.kind === 'frames'"
+                        variant="text"
+                        @click="openFile(item.output)"
+                        :title="t('open-folder')"
+                        icon="mdi-folder-open"
+                        class="hover-scale btn"></v-btn>
+                      <v-btn
+                        v-else
                         variant="text"
                         @click="openFile(item.output)"
                         :title="t('open-file')"
@@ -911,7 +1035,7 @@ function coverUrl(task: Task) {
                         @click="
                           () => {
                             if (item.status.type === 'done') {
-                              openOutputDialog(item.status.output, item.name);
+                              openOutputDialog(item.status.output, item.name, item);
                             }
                           }
                         "
@@ -941,7 +1065,7 @@ function coverUrl(task: Task) {
       <div class="tasks-view__bar">
         <span class="tasks-view__count">{{ t('selected-count', { n: selectedIds.size }) }}</span>
         <v-spacer></v-spacer>
-        <CfgSwitch class="tasks-view__switch" small :label="t('remove-after-render')" v-model="removeAfterRender" />
+        <CfgSwitch class="tasks-view__switch" small :label="t('remove-after-render')" :tip="t('remove-after-render-tip')" v-model="removeAfterRender" :default="false" />
         <v-btn class="hover-scale" size="small" variant="text" :disabled="!orderedTasks.length" @click="selectAll" v-t="'select-all'"></v-btn>
         <v-btn class="hover-scale" size="small" variant="text" :disabled="!orderedTasks.length" @click="selectInvert" v-t="'select-invert'"></v-btn>
         <v-btn class="hover-scale" size="small" variant="text" :disabled="!selectedIds.size" @click="pauseSelectTask" v-t="'pause-select'"></v-btn>
@@ -974,6 +1098,39 @@ function coverUrl(task: Task) {
           ></v-combobox>
         </v-card-text>
         <v-card-actions class="justify-end">
+          <!-- 失败时输出目录里可能躺着没写完的 mp4，一键删掉，免得被当成成片发布 -->
+          <v-btn
+            v-if="outputDialogTask && ['failed', 'canceled'].includes(outputDialogTask.status.type)"
+            class="hover-scale"
+            variant="text"
+            prepend-icon="mdi-delete-outline"
+            @click="deletePartialOutput"
+            v-t="'delete-output'"
+          ></v-btn>
+          <!-- 报错时的标准动作：打包现场 + 开 issue 页（标题与失败摘要预填） -->
+          <v-btn
+            class="hover-scale"
+            variant="text"
+            prepend-icon="mdi-package-variant"
+            :loading="exportingFeedback"
+            @click="exportFeedback"
+            v-t="'export-feedback'"
+          ></v-btn>
+          <v-btn
+            class="hover-scale"
+            variant="text"
+            prepend-icon="mdi-link-variant"
+            @click="openIssuePage"
+            v-t="'open-issue'"
+          ></v-btn>
+          <!-- 报错时最常用的一步：整段复制出去贴给作者（颜色码在复制时剥掉） -->
+          <v-btn
+            class="hover-scale"
+            variant="text"
+            prepend-icon="mdi-content-copy"
+            @click="copyOutput"
+            v-t="'copy-output'"
+          ></v-btn>
           <v-btn
             class="hover-scale"
             variant="text"
@@ -1287,6 +1444,22 @@ function coverUrl(task: Task) {
   line-height: 1.25;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: var(--phi-label-primary);
+}
+
+/* 任务类型徽章：与难度徽章同高但更轻，避免和难度徽章抢视线 */
+.task-row__kind {
+  flex: none;
+  padding: 1px 6px;
+  border: 0.5px solid var(--phi-border-l3);
+  border-radius: 0;
+  color: var(--phi-label-secondary);
+  font-size: 0.7rem;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.task-row__kind--frames {
   color: var(--phi-label-primary);
 }
 

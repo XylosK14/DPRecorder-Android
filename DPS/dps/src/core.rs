@@ -63,7 +63,9 @@ pub use render::{copy_fbo, internal_id, MSRenderTarget};
 pub mod rotary;
 
 mod resource;
-pub use resource::{DigitStyle, NoteStyle, ParticleEmitter, ResPackInfo, Resource, ResourcePack, SfxMap, BUFFER_SIZE, DPI_VALUE};
+pub use resource::{
+    hit_clips, DigitStyle, NoteStyle, ParticleEmitter, ResPackInfo, Resource, ResourcePack, SfxMap, BUFFER_SIZE, DPI_VALUE,
+};
 
 mod smooth;
 pub use smooth::Smooth;
@@ -72,14 +74,13 @@ pub mod sweep;
 
 mod tween;
 pub use tween::{
-    easing_from, BezierTween, ClampedTween, CurveTween, GeneralIntegralTween, IntegralClampedTween, IntegralStaticTween, SpeedIntegralTween, StaticTween,
+    easing_from, BezierTween, ClampedTween, CurveTween, GeneralIntegralTween, IntegralClampedTween, IntegralStaticTween, ReversedTween, SpeedIntegralTween, StaticTween,
     TweenFunction, TweenId, TweenMajor, TweenMinor, Tweenable, TWEEN_FUNCTIONS,
 };
 
 #[cfg(feature = "video")]
 mod video;
-pub mod water;
-pub mod lava;
+pub mod riztime;
 #[cfg(feature = "video")]
 pub use prpr_avc::demux_audio;
 #[cfg(feature = "video")]

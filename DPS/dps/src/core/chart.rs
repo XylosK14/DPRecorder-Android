@@ -1,5 +1,5 @@
 use super::{
-    BlockArea, BlockAreaRenderer, BlockGroup, BpmList, Effect, JudgeLine, JudgeLineKind, Matrix, NextArea, NoiseLayer, NoteKind, Resource, UIElement, Vector,
+    BlockArea, BlockAreaRenderer, BlockGroup, BpmList, Effect, JudgeLine, JudgeLineKind, Matrix, NextArea, NoiseLayer, NoteKind, Point, Resource, UIElement, Vector,
 };
 use crate::{
     core::Object,
@@ -34,6 +34,11 @@ const PROGRESS_BAR_COLOR: Color = Color::new(0.565, 0.565, 0.565, 1.0);
 pub struct Chart {
     pub offset: f64,
     pub lines: Vec<JudgeLine>,
+    /// Rizline 谱面的**原始数据**：只有 `chart.json` 谱面才有，画面由 [`crate::rizline`] 的
+    /// 原生管线画，`lines` 只管判定与进度条。
+    pub rizline: Option<crate::rizline::Chart>,
+    /// Phigros 谱面附带的 Riztime（`riztime` 字段）：只负责背景圆与底色。
+    pub riztime: Option<crate::core::riztime::Riztime>,
     pub bpm_list: RefCell<BpmList>,
     pub settings: ChartSettings,
     pub extra: ChartExtra,
@@ -82,11 +87,51 @@ pub struct Chart {
     /// 「卡顿变速」是否已经落到这份谱面上：与 `chart_mods_applied` 同理，渲染器先改一遍、
     /// `GameScene` 再按同一份配置调一次时不能把曲线叠两层。
     stutter_speed_applied: bool,
+    /// 「谱面倒放」是否已经翻过（同一份谱面只翻一次，见 [`Self::reverse`]）。
+    pub reversed: bool,
     /// 「分数策略」：谱面包根上的 `strategy.json`（Editor 的分数计算器写进去的）。
     ///
     /// AUTOPLAY 判定时按它把点名的按键打成 Good / Bad / Miss（见 `crate::score`）；
     /// 为空表示这张谱面没有策略，一切照旧。
     pub score_strategy: Option<crate::score::ScoreStrategy>,
+}
+
+pub struct ElementTransform {
+    pub model: Matrix,
+    pub rotation: Matrix,
+    pub color: Color,
+}
+
+impl ElementTransform {
+    pub fn map_point(&self, x: f32, y: f32) -> Vector {
+        let point = self.model.transform_point(&Point::new(x, y));
+        Vector::new(point.x, point.y)
+    }
+
+    pub fn rigid_at(&self, x: f32, y: f32) -> Option<Matrix> {
+        let col = self.model.column(1);
+        let sy = (col[0] * col[0] + col[1] * col[1]).sqrt();
+        if sy.abs() < f32::EPSILON {
+            return None;
+        }
+        let head = Matrix::new_translation(&self.map_point(x, y))
+            * self.rotation
+            * Matrix::new_nonuniform_scaling(&Vector::new(1., sy));
+        Some(self.model.try_inverse()? * head)
+    }
+}
+
+/// 本帧真正参与判定的噪域：渲染画什么，判定就挡什么。
+///
+/// 渲染侧的噪域开关不止「总开关」一个（见 [`Chart::render_block_area`]），判定单独按谱面自带的
+/// `block_areas` 算就会两头都错：画出来的合成噪域不挡，画不出来的原谱噪域反而挡。
+pub struct TouchNoise {
+    /// 谱面自带的 `block_areas` / `next_block_areas` 是否算噪域
+    pub chart_areas: bool,
+    /// 整屏算噪域，只有 `rects` 是能按的洞（强制定位）
+    pub fullscreen: bool,
+    /// `fullscreen` 时是洞，否则是噪域本体（反向强制定位、纯配置的按键噪域）
+    pub rects: Vec<[f32; 4]>,
 }
 
 impl Chart {
@@ -115,6 +160,8 @@ impl Chart {
         Self {
             offset,
             lines,
+            rizline: None,
+            riztime: None,
             bpm_list: RefCell::new(bpm_list),
             settings,
             extra,
@@ -135,6 +182,7 @@ impl Chart {
             trs,
             chart_mods_applied: false,
             stutter_speed_applied: false,
+            reversed: false,
             score_strategy: None,
         }
     }
@@ -238,6 +286,55 @@ impl Chart {
         super::chart_mod::finish(&mut self.lines);
     }
 
+    /// 「谱面倒放」：把整张谱面沿时间轴翻过来，`t' = axis * 2 - t`，之后照常正向播放。
+    ///
+    /// 按键的判定时刻、长按两端、判定线 / 按键的全部动画、噪域与特效的生效区间、视频的出场时刻
+    /// 都跟着镜像；按键的落点（判定线）不变 —— 倒着放的是「什么时候判」，不是「判在哪」。
+    /// 音乐要按同一个镜像轴倒过来（渲染器负责），`axis` 里的 `- offset` 就是为了让两边逐样本对齐：
+    /// 按键音在 `t + offset` 响，倒过来的音乐在 `2 * axis + 2 * offset - t` 处才是原来那段。
+    ///
+    /// 同一份谱面只翻一次：渲染器为了先拿到翻过的按键（离线打击音轨按它铺）会提前翻一遍，
+    /// `GameScene` 之后按同一份配置再调时不重复翻。
+    pub fn reverse(&mut self, axis: f64) {
+        if self.reversed {
+            return;
+        }
+        self.reversed = true;
+        let total = axis * 2.;
+        for line in &mut self.lines {
+            line.reverse(total);
+        }
+        for effect in self.extra.effects.iter_mut().chain(self.extra.global_effects.iter_mut()) {
+            effect.reverse(total);
+        }
+        for (video, _) in self.extra.videos.iter_mut() {
+            video.reverse(total);
+        }
+        for area in &mut self.block_areas {
+            area.reverse(total);
+        }
+    }
+
+    /// 谱面里最晚的一个时间点（按键、动画关键帧、特效区间、视频出场），倒放选址用。
+    ///
+    /// 镜像轴要压在它后面，否则「写到音乐结束之后的按键」翻过来会变成负时间、整颗消失。
+    pub fn max_time(&self) -> f64 {
+        let mut max = 0.0f64;
+        for line in &self.lines {
+            max = max.max(line.max_time());
+        }
+        for effect in self.extra.effects.iter().chain(self.extra.global_effects.iter()) {
+            max = max.max(effect.max_time());
+        }
+        for (video, _) in &self.extra.videos {
+            max = max.max(video.max_time());
+        }
+        for area in &self.block_areas {
+            max = max.max(area.disappear_time);
+        }
+        max
+    }
+
     /// 谱面里最后一个按键结束的时刻：长条取尾端，其余取判定时刻；没有按键时为 `0`。
     ///
     /// 谱面允许按键写到音乐结束之后（长条尾端写成整曲长度之外很常见），而 `Resource::new` 把
@@ -298,6 +395,44 @@ impl Chart {
         self.attach_ui[element as usize - 1].is_some()
     }
 
+    /// 没绑定判定线时这种 UI 元素用的颜色。
+    fn element_default_color(element: UIElement) -> Color {
+        if matches!(element, UIElement::Bar) {
+            PROGRESS_BAR_COLOR
+        } else {
+            WHITE
+        }
+    }
+
+    fn element_transform(
+        &self,
+        res: &Resource,
+        element: UIElement,
+        scale_point: Option<(f32, f32)>,
+        rotation_point: Option<(f32, f32)>,
+    ) -> Option<ElementTransform> {
+        let id = self.attach_ui[element as usize - 1]?;
+        let lines = &self.lines;
+        let line = &lines[id];
+        let object = &line.object;
+        let angle = -line.fetch_rot(lines).to_radians();
+        let mut tr = line.fetch_pos(res, lines);
+        tr.y *= -res.aspect_ratio;
+        tr.x *= res.aspect_ratio;
+        let scale = object.now_scale_wrt_point(scale_point.map_or_else(|| Vector::default(), |(x, y)| Vector::new(x, y)));
+        let rotation = Object::new_rotation_wrt_point(
+            Rotation2::new(angle),
+            rotation_point.map_or_else(|| Vector::default(), |(x, y)| Vector::new(x, y)),
+        );
+        let mut color = line.color.now_opt().unwrap_or_else(|| Self::element_default_color(element));
+        color.a *= object.now_alpha().max(0.);
+        Some(ElementTransform {
+            model: Matrix::new_translation(&tr) * rotation * scale,
+            rotation: Object::new_rotation_wrt_point(Rotation2::new(angle), Vector::default()),
+            color,
+        })
+    }
+
     #[inline]
     pub fn with_element<R>(
         &self,
@@ -308,28 +443,24 @@ impl Chart {
         rotation_point: Option<(f32, f32)>,
         f: impl FnOnce(&mut Ui, Color) -> R,
     ) -> R {
-        let default_color = if matches!(element, UIElement::Bar) { PROGRESS_BAR_COLOR } else { WHITE };
-        if let Some(id) = self.attach_ui[element as usize - 1] {
-            let lines = &self.lines;
-            let line = &lines[id];
-            let object = &line.object;
-            let translation = {
-                let mut tr = line.fetch_pos(res, lines);
-                tr.y *= -res.aspect_ratio;
-                tr.x *= res.aspect_ratio;
-                let sc = object.now_scale_wrt_point(scale_point.map_or_else(|| Vector::default(), |(x, y)| Vector::new(x, y)));
-                let ro = Object::new_rotation_wrt_point(
-                    Rotation2::new(-line.fetch_rot(lines).to_radians()),
-                    rotation_point.map_or_else(|| Vector::default(), |(x, y)| Vector::new(x, y)),
-                );
-                Matrix::new_translation(&tr) * ro * sc
-            };
-            let mut color = line.color.now_opt().unwrap_or(default_color);
-            color.a *= object.now_alpha().max(0.);
-            ui.with(translation, |ui| f(ui, color))
-        } else {
-            f(ui, default_color)
-        }
+        self.with_element_transform(ui, res, element, scale_point, rotation_point, |ui, color, _| f(ui, color))
+    }
+
+    #[inline]
+    pub fn with_element_transform<R>(
+        &self,
+        ui: &mut Ui,
+        res: &Resource,
+        element: UIElement,
+        scale_point: Option<(f32, f32)>,
+        rotation_point: Option<(f32, f32)>,
+        f: impl FnOnce(&mut Ui, Color, &ElementTransform) -> R,
+    ) -> R {
+        let transform = self
+            .element_transform(res, element, scale_point, rotation_point)
+            .unwrap_or_else(|| ElementTransform { model: Matrix::identity(), rotation: Matrix::identity(), color: Self::element_default_color(element) });
+        let color = transform.color;
+        ui.with(transform.model, |ui| f(ui, color, &transform))
     }
 
     pub async fn load_textures(&mut self, fs: &mut dyn FileSystem) -> Result<()> {
@@ -437,6 +568,7 @@ impl Chart {
         // 「待判按键」：每帧重新收敛一次「判定时刻最靠前的那个还没判定的按键」
         //（`Note::render` 顺手往小里更新），染色那一趟靠它认出要染色的按键。
         res.pending_note_time.set(f64::INFINITY);
+        res.riztime = self.riztime.clone();
         let chart_model = res.chart_model();
         res.apply_model_of(&chart_model, |res| {
             #[cfg(feature = "video")]
@@ -472,6 +604,14 @@ impl Chart {
 
             // 「Clock Paradox」：正中的白线大表盘同样垫在判定线与按键下面。
             crate::core::clock_paradox_sp::render(res);
+
+            // Riztime：挑战时段的背景圆同样垫在判定线与按键下面。
+            if let Some(riztime) = &res.riztime {
+                // 透明 / 鬼影背景不能画圆；纯色背景是整屏底色，也不叠圆。
+                if !res.config.transparent_bg && !res.config.ghost_effect && res.config.solid_bg.is_none() {
+                    riztime.render_background(res.time, res.aspect_ratio);
+                }
+            }
 
             // 「实时 BPM 染色」：每帧先统计一次全谱的「主流 BPM」——拥有按键最多的那个 BPM 值。
             // 统计口径是按键个数而不是时长：染色是按颗的，按键多的那个 BPM 才该算「主流」。
@@ -514,15 +654,6 @@ impl Chart {
 
             res.note_buffer.borrow_mut().draw_all();
 
-            // 「落点模拟」：每根固定落点画成一个半透明的蓝色球，压在按键之上 —— 它模拟的是手指按在
-            // 屏幕上的触点，半径就是「落点宽度」，所以球边到落点中心的距离就是断连判据。
-            for &(x, y, half, _) in &res.sim_touch_points {
-                // 一圈柔光晕 + 半透明球体 + 偏左上的高光，模拟按在屏幕上的触点（`draw_circle` 没有渐变）。
-                draw_circle(x, y, half * 1.16, Color::new(0.3, 0.7, 1., 0.10));
-                draw_circle(x, y, half, Color::new(0.3, 0.7, 1., 0.30));
-                draw_circle(x, y, half * 0.74, Color::new(0.42, 0.78, 1., 0.14));
-                draw_circle(x - half * 0.30, y - half * 0.30, half * 0.24, Color::new(0.88, 0.96, 1., 0.30));
-            }
             if res.config.aggressive_note {
                 res.note_pos_map.clear();
             }
@@ -538,10 +669,44 @@ impl Chart {
         });
     }
 
+    /// 只画判定线与按键（不画视频 / 背景附加层），由调用方设置深度过滤与渲染目标；
+    /// 用于 `targetRange` 的透明对象层。
+    pub(crate) fn render_masked_objects(&self, ui: &mut Ui, res: &mut Resource) {
+        let chart_model = res.chart_model();
+        res.apply_model_of(&chart_model, |res| {
+            let mut guard = self.bpm_list.borrow_mut();
+            for id in &self.order {
+                if res.config.jingluan_sp_mode && self.lines[*id].notes.is_empty() {
+                    continue;
+                }
+                self.lines[*id].render(ui, res, &self.lines, &mut guard, &self.settings, *id);
+            }
+            drop(guard);
+            res.note_buffer.borrow_mut().draw_all();
+        });
+    }
+
+    /// 谱面里判定线与按键实际用到的深度（去重）。`targetRange` 的深度段据此跳过空段，
+    /// 避免把效果作用在完全没有对象的透明层上。
+    pub(crate) fn object_depths(&self) -> Vec<f32> {
+        let mut depths = Vec::new();
+        for line in &self.lines {
+            if !depths.contains(&line.depth) {
+                depths.push(line.depth);
+            }
+            for note in &line.notes {
+                if !depths.contains(&note.depth) {
+                    depths.push(note.depth);
+                }
+            }
+        }
+        depths
+    }
+
     /// 「待判按键」染色：把判定时刻最靠前的那个按键**用他自己的绘制代码**再画一遍，只换颜色。
     ///
     /// 为什么照抄 `Chart::render` 这一小段、而不是自己拿矩阵重画一份贴图：按键的绘制里还有
-    /// 长条本体 / 头尾、双押提示贴图、淡出、屏幕进水、旋转与移动时间等一大堆规则，自己复刻
+    /// 长条本体 / 头尾、双押提示贴图、淡出、旋转与移动时间等一大堆规则，自己复刻
     /// 必然对不上。这里只是把 `pending_tint` 打开，
     /// `Note::render` 就会跳过别的按键与判定范围 / 强制定位等副作用、`JudgeLine::render` 会跳过
     /// 判定线本体，于是同一段代码把目标按键按新颜色原样画一遍。
@@ -626,6 +791,138 @@ impl Chart {
         );
     }
 
+    /// 本帧的噪域口径：与 [`Self::render_block_area`] 的开关、提前返回条件一一对应。
+    ///
+    /// - 揭示模式不画噪域本体、只给谱面自带的方块描一圈轮廓，所以只有原谱方块算噪域；
+    /// - 拍平类谱面（定轨 / 陈列 / 旋转 / 扫线）整层不画 ⇒ 没有噪域；
+    /// - 纯配置谱面不画谱面自带的方块（拍平后坐标对不上），被标了噪域的按键周围那块矩形就是
+    ///   噪域本体；
+    /// - 强制定位铺整屏合成噪域、洞外全挡；「反向强制定位」反过来，只有按键那圈矩形算噪域；
+    ///   「噪域总开关」关掉时整屏也不铺、不挡；
+    /// - 「保留原噪域」决定原谱方块还画不画，也就决定它还算不算噪域；「噪域总开关」关掉时
+    ///   原谱方块同样不算。
+    pub fn touch_noise(&mut self, res: &Resource, t: f64) -> TouchNoise {
+        let none = TouchNoise {
+            chart_areas: false,
+            fullscreen: false,
+            rects: Vec::new(),
+        };
+        if res.config.fixed_lane_chart
+            || res.config.chart_mod_arrange
+            || res.config.rotary_chart
+            || res.config.sweep_chart
+        {
+            return none;
+        }
+        let show_chart_noise = res.config.render_block_area || res.config.simplified_block_area;
+        // 揭示模式不画噪域本体（`render_block_area` 在那之前就把合成噪域清空了），只把谱面
+        // 自带的方块描一圈轮廓，所以这里只剩原谱方块算噪域，纯配置谱面没有轮廓可画。
+        if res.config.block_area_reveal {
+            return TouchNoise {
+                chart_areas: res.config.render_block_area && !res.config.pure_config_chart,
+                fullscreen: false,
+                rects: Vec::new(),
+            };
+        }
+        if res.config.pure_config_chart {
+            if !res.config.pure_config_chart_noise {
+                return none;
+            }
+            return TouchNoise {
+                chart_areas: false,
+                fullscreen: false,
+                rects: self.position_rects(res, t, true).unwrap_or_default(),
+            };
+        }
+        if res.config.block_area_force_position {
+            // 「噪域总开关」关掉时整屏那块合成噪域也不铺（「噪域按键 / 判定线」只是贴在按键 /
+            // 判定线上的贴图，不算噪域），于是整层都不挡。
+            if !show_chart_noise {
+                return none;
+            }
+            return TouchNoise {
+                chart_areas: res.config.block_area_force_keep_noise,
+                fullscreen: !res.config.block_area_force_invert,
+                rects: self.position_rects(res, t, false).unwrap_or_default(),
+            };
+        }
+        TouchNoise {
+            chart_areas: show_chart_noise,
+            fullscreen: false,
+            rects: Vec::new(),
+        }
+    }
+
+    /// 按键周围那些矩形的 chart 坐标 `(x_min, y_min, x_max, y_max)`：「强制定位」的洞与
+    /// 「纯配置谱面」的按键噪域共用这一份几何。
+    ///
+    /// 中心取按键**在判定线上**的横坐标（判定线自身变换之后的 chart 坐标），不跟按键在屏幕上的
+    /// 高度跑：手指按在判定线上，矩形跟着判定线走才有意义。半宽 / 半高、时间窗都与渲染侧同一组
+    /// 配置（判定前 `*_time` 秒到判定后 `*_delay` 秒，长按按尾端算）；`noise` 选纯配置那组参数
+    /// 与「被噪域盖住」的按键，否则用强制定位那组与 `force_position_drawn`。
+    ///
+    /// `None` = 半宽 / 半高不为正，一个矩形都画不出来。
+    fn position_rects(&mut self, res: &Resource, t: f64, noise: bool) -> Option<Vec<[f32; 4]>> {
+        let (width, height, before, after) = if noise {
+            (
+                res.config.pure_config_chart_noise_width,
+                res.config.pure_config_chart_noise_height,
+                res.config.pure_config_chart_noise_time as f64,
+                res.config.pure_config_chart_noise_delay as f64,
+            )
+        } else {
+            (
+                res.config.block_area_force_width,
+                res.config.block_area_force_height,
+                res.config.block_area_force_time as f64,
+                res.config.block_area_force_delay as f64,
+            )
+        };
+        let screen_height = 2. / res.aspect_ratio;
+        let hw = width * screen_height / 10.;
+        let hh = height * screen_height * 0.5;
+        if hw <= 0. || hh <= 0. {
+            return None;
+        }
+        let mut rects = Vec::new();
+        for index in 0..self.lines.len() {
+            let xform = self.lines[index].now_transform(res, &self.lines);
+            let len = self.lines[index].notes.len();
+            for id in 0..len {
+                let note = &mut self.lines[index].notes[id];
+                // 时间窗与渲染侧一致：判定前 `*_time` 秒到判定后 `*_delay` 秒（长按按尾端算）
+                let end_time = match note.kind {
+                    NoteKind::Hold { end_time, .. } => end_time,
+                    _ => note.time,
+                };
+                if note.time - t > before || t - end_time > after {
+                    continue;
+                }
+                let selected = if noise {
+                    note.pure_config_noise
+                } else {
+                    note.force_position_drawn(res)
+                };
+                // fake 不是按键；隐藏的按键不画矩形（`Note::render` 在这之前就返回了）
+                if note.fake || note.hidden || !selected {
+                    continue;
+                }
+                note.object.translation.0.set_time(t);
+                let x = note.object.translation.0.now();
+                let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+                for (dx, dy) in [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)] {
+                    let p = xform.transform_point(&Point::new(x + dx, dy));
+                    x0 = x0.min(p.x);
+                    y0 = y0.min(p.y);
+                    x1 = x1.max(p.x);
+                    y1 = y1.max(p.y);
+                }
+                rects.push([x0, y0, x1, y1]);
+            }
+        }
+        Some(rects)
+    }
+
     pub fn render_block_area(&self, res: &mut Resource) {
         // 判定范围（`Chart::render` 里画的，在本函数之前）读的是**上一帧**烘出来的噪域掩码
         // 画布 + 判定范围材质；这里先清掉，等这一帧的管线跑完（`native/shader.rs` 里
@@ -703,8 +1000,9 @@ impl Chart {
         let forced = [BlockArea::force_position_fullscreen()];
         // 全屏那块合成噪域铺在**下层**：`render_all` 先铺 `underlay`、再铺 `blocks`，所以
         // 勾了「保留原噪域」时谱面自带的方块画在它上面（编号、岩浆贴图、简化文字都照旧）。
-        // 反向强制定位没有全屏块，`underlay` 是空的。
-        let underlay: &[BlockArea] = if force && !force_invert { &forced } else { &[] };
+        // 反向强制定位没有全屏块，`underlay` 是空的。「噪域总开关」关掉时同样不铺：那一层
+        // 也是噪域，判定按「关了就没有」处理（见 `touch_noise`），两边保持一致。
+        let underlay: &[BlockArea] = if force && !force_invert && show_chart_noise { &forced } else { &[] };
         // 谱面自带的方块：强制定位默认整层换掉，勾了「保留原噪域」才并进来（反向时同理）；
         // 噪域总开关关掉时也整层不画，只留「噪域按键」。
         let blocks: &[BlockArea] = if !show_chart_noise || (force && !keep_noise) { &[] } else { &self.block_areas };
@@ -754,5 +1052,50 @@ impl Chart {
             }
             super::block_area::render_native_block_areas(res, &[], &[], areas, time, flip_x, simplified, reuse, &self.blocked_touches);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ElementTransform, Matrix, Object, Point, Rotation2, Vector};
+    use macroquad::prelude::WHITE;
+
+    #[test]
+    fn rigid_part_keeps_width_but_follows_y_scale() {
+        let scale_point = Vector::new(-1., -0.98);
+        let (sx, sy) = (2., 3.);
+        let scale = Matrix::new_translation(&-scale_point)
+            .append_nonuniform_scaling(&Vector::new(sx, sy))
+            .append_translation(&scale_point);
+        let rotation = Object::new_rotation_wrt_point(Rotation2::new(0.3), Vector::new(0., 0.5));
+        let (tx, ty) = (0.2, -0.1);
+        let model = Matrix::new_translation(&Vector::new(tx, ty)) * rotation * scale;
+        let transform = ElementTransform {
+            model,
+            rotation: Object::new_rotation_wrt_point(Rotation2::new(0.3), Vector::default()),
+            color: WHITE,
+        };
+
+        let (hw, height) = (0.003, 0.02);
+        let center = Vector::new(-1. + 0.8, -0.98);
+        let rigid = transform.rigid_at(center.x, center.y).unwrap();
+        let drawn = |x: f32, y: f32| {
+            let point = (model * rigid).transform_point(&Point::new(x, y));
+            Vector::new(point.x, point.y)
+        };
+
+        let origin = drawn(0., 0.);
+        let expected = transform.map_point(center.x, center.y);
+        assert!((origin - expected).norm() < 1e-5, "{origin:?} != {expected:?}");
+
+        let half_width = (drawn(hw, 0.) - origin).norm();
+        let half_height = (drawn(0., height / 2.) - origin).norm();
+        assert!((half_width - hw).abs() < 1e-5, "half width {half_width} != {hw}");
+        let expected_half_height = height / 2. * sy;
+        assert!((half_height - expected_half_height).abs() < 1e-5, "half height {half_height} != {expected_half_height}");
+
+        let axis = drawn(1., 0.) - origin;
+        let expected_axis = transform.rotation.transform_vector(&Vector::new(1., 0.));
+        assert!((axis - expected_axis).norm() < 1e-5, "{axis:?} != {expected_axis:?}");
     }
 }

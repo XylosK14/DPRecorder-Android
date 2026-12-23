@@ -164,6 +164,16 @@ impl JudgeLineCache {
     }
 }
 
+/// 物量超过这个数就算「压测谱面」：逐帧只更新判定窗口附近的按键，见 [`JudgeLine::update`]。
+pub const LARGE_NOTE_COUNT: usize = 10_000;
+
+/// 「压测谱面」里离判定还很远的按键不必逐帧更新，提前量取这么多秒。
+///
+/// 判定由 `Judge` 自己的时间游标推进，不依赖这里；这些按键既判不到、也画不到屏幕上
+/// （渲染只扫屏幕高度以内的那一小段）。10 秒足够覆盖流速拉到顶时按键从屏幕外滑进来的距离，
+/// 又远小于整张谱面的时长，物量越大省得越多。
+const LARGE_NOTE_FAR_HORIZON: f64 = 10.;
+
 pub struct JudgeLine {
     pub object: Object,
     pub color: Anim<Color>,
@@ -175,6 +185,8 @@ pub struct JudgeLine {
     pub parent: Option<usize>,
     pub rotate_with_parent: bool,
     pub z_index: i32,
+    /// 着色器 `targetRange` 筛选用的深度；非 RPE 谱面为 RPE 的 `2 + 同 zOrder 排序名次` 默认值。
+    pub depth: f32,
     pub show_below: bool,
     /// 判定线的半长（世界坐标，画出来是 `[-length, length]` 这一段）。
     /// `None` 用全局的 `res.info.line_length`；目前只有本程序自己扩展的 PEC 命令 `cl` 会写它
@@ -190,6 +202,36 @@ unsafe impl Sync for JudgeLine {}
 unsafe impl Send for JudgeLine {}
 
 impl JudgeLine {
+    /// 沿时间轴翻转整条判定线与它的所有按键（`total` 是镜像轴的两倍）。
+    pub fn reverse(&mut self, total: f64) {
+        self.object.reverse(total);
+        self.color.reverse(total);
+        self.height.reverse(total);
+        self.incline.reverse(total);
+        self.ctrl_obj.get_mut().reverse(total);
+        for note in &mut self.notes {
+            note.reverse(total);
+        }
+        // 按键的排序键里带着 `translation.y` 的**当前值**（见 [`JudgeLineCache::new`]），
+        // 动画翻过之后这个值也变了，所以整张表重建，不能只 `reset`。
+        self.cache = JudgeLineCache::new(&mut self.notes);
+    }
+
+    /// 这条判定线（含按键）最晚的一个时间点，倒放选址用。
+    pub fn max_time(&self) -> f64 {
+        let mut max = self
+            .object
+            .max_time()
+            .max(self.color.max_time())
+            .max(self.height.max_time())
+            .max(self.incline.max_time())
+            .max(self.ctrl_obj.borrow().max_time());
+        for note in &self.notes {
+            max = max.max(note.max_time());
+        }
+        max
+    }
+
     pub fn update(&mut self, res: &mut Resource, tr: Matrix, bpm_list: &mut BpmList, index: usize) {
         // self.object.set_time(res.time); // this is done by chart, chart has to calculate transform for us
         let rot = self.object.rotation.now();
@@ -204,47 +246,24 @@ impl JudgeLine {
         //   });
         //   retain 在删除元素时需要将后续所有元素前移（memmove），开销为 O(n)
 
+        // 「压测谱面」（物量 > 10 000）逐帧只更新判定窗口附近的按键：远处那些每帧 `set_time`
+        // 一次就要采样一整套动画，几万物量时这一项就是每帧几十万次查找，手机直接卡死。
+        // 它们本来也判不到、画不到，跳过不影响判定与显示；正常谱面走全量更新，行为不变。
+        let far_limit = (self.notes.len() > LARGE_NOTE_COUNT).then(|| res.time + LARGE_NOTE_FAR_HORIZON);
+
         let mut i = 0;
         while i < self.cache.update_order.len() {
             let id = self.cache.update_order[i];
+            if far_limit.is_some_and(|limit| self.notes[id as usize].time > limit) {
+                i += 1;
+                continue;
+            }
             let note = &mut self.notes[id as usize];
             note.update(res, rot, &tr, &mut ctrl_obj, line_height, bpm_list, index);
             if note.dead() {
                 self.cache.update_order.swap_remove(i); // update_order 顺序不影响功能
             } else {
                 i += 1;
-            }
-        }
-        // 「屏幕进水」：普通按键（Click / Drag / Flick）不需要逐帧更新，所以第一次 `note.update`
-        // 之后就因为 `Note::dead()` 被移出 `update_order`（只有长度没走完的长条会留下）—— 溺水
-        // 扣血必须在这里单独补一遍，否则只有长条会掉血。`water_last == res.time` 表示这一帧上面
-        // 那圈已经更新过它（长条），跳过。
-        //
-        // 扣血条件是「按键画在屏幕里」（由 `Note::update_water` 自己判断），**不**限制离判定
-        // 还有多久：慢慢飘下来的按键可以在水里泡很久，早该掉血了。这里只用一个很宽的下界把
-        // 遥远未来的音符挡掉，省掉无谓的坐标变换。
-        if res.config.water_screen {
-            for note in self.notes.iter_mut() {
-                if note.water.last == res.time {
-                    continue;
-                }
-                // 只要按键的坐标还画在屏幕里就一直算溺水时间（由 `Note::update_water`
-                // 自己判断）—— 既不限制判定过去多久，也**不跳过未来音符**：表演用的 Drag
-                // 常常很晚才被判定（本谱 line9 上就有一条 2:32 的），却从 0:12 起就画在水里；
-                // 它一旦提前离开 `update_order`（例如 object 提前 dead），时间下界
-                //（如 `res.time < note.time - 60.`）会让它永远拿不到扣血。
-                crate::core::water::update(note, res, &tr, &mut ctrl_obj, line_height);
-            }
-        }
-        // 「谱面进岩浆」：同样的理由每帧补一遍 —— 普通按键第一次 `note.update` 之后就离开
-        // `update_order` 了，不补的话只有长条会被烧。`lava.last == res.time` 表示这一帧上面
-        // 那圈已经更新过它。
-        if res.config.lava_fall {
-            for note in self.notes.iter_mut() {
-                if note.lava.last == res.time {
-                    continue;
-                }
-                crate::core::lava::update(note, res, &tr, &mut ctrl_obj, line_height);
             }
         }
         drop(ctrl_obj);
@@ -279,20 +298,6 @@ impl JudgeLine {
         };
         let not_judge = |index: usize| {
             let note = &self.notes[index];
-            // 「屏幕进水」/「谱面进岩浆」：死亡动画播放期间（`death > 0`）不能被当成「可以跳过」
-            // 而移出渲染列表 —— 否则普通按键（Click / Drag / Flick）的常红 + 倾斜 + 淡出
-            // 只会闪一帧就没了（这个游标一推进，`Line::render` 的循环就再也扫不到它）。
-            let (death, death_total) = note.danger_death();
-            if death > 0. {
-                return false;
-            }
-            if death_total > 0. {
-                // 「屏幕进水」/「谱面进岩浆」：死亡的动画已经播完 ⇒ 直接移出渲染列表。否则长条要
-                // 一直画到自己的 `end_time`（原版「判定后长条淡化」那条路），屏幕上会留一根发白的
-                // 半透明长条（去掉长条死亡后的淡色效果）。`Note::dead()` 同一帧也会把它从
-                // `update_order` 里拿掉。
-                return true;
-            }
             let judged = matches!(note.judge, JudgeStatus::Judged);
             let force_end = match note.kind {
                 // Hold 的判定时刻取长条末尾，与 `Note::render_force_linger` 一致。
@@ -402,15 +407,24 @@ impl JudgeLine {
     pub fn render(&self, ui: &mut Ui, res: &mut Resource, lines: &[JudgeLine], bpm_list: &mut BpmList, settings: &ChartSettings, id: usize) {
         let alpha = self.object.now_alpha();
         let color = self.color.now_opt();
+        let line_in_filter = res.depth_allowed(self.depth);
         res.with_model(self.now_transform(res, lines), |res| {
             res.with_model(self.object.now_scale(), |res| {
                 // 「待判按键」染色那一趟只重画那一个按键，判定线本体（以及贴图/gif 判定线）不重画。
-                if !res.pending_tint.get() {
+                if !res.pending_tint.get() && line_in_filter {
                     res.apply_model(|res| match &self.kind {
                     JudgeLineKind::Normal => {
                         if res.config.render_line {
                             let hex_str = &res.config.linecolor;
-                            let global_default_color = Self::hex_to_color(hex_str, res.judge_line_color);
+                            // 「Milthm UI」的判定线是白色：Milthm 只在谱面给这条线配了颜色时
+                            // 才染色（`MilStoryboardAssets::getColor` 无颜色区直接返回白），
+                            // 所以这里不沿用皮肤自带的「完美色」。
+                            let milthm = res.config.render_ui_milthm;
+                            let global_default_color = if milthm {
+                                WHITE
+                            } else {
+                                Self::hex_to_color(hex_str, res.judge_line_color)
+                            };
                             // 旧版本UI：判定线强制为白色
                             let mut color = color.unwrap_or(global_default_color);
                             // 「判定线不透明度」：整体再乘一次，1 = 皮肤原样。
@@ -430,8 +444,12 @@ impl JudgeLine {
                             } else {
                                 half
                             };
-                            // 「判定线粗细倍率」乘在皮肤自带的粗细上（0 = 不画线身）
-                            let thickness = (if settings.line_reference_y_axis {
+                            // 「判定线粗细倍率」乘在皮肤自带的粗细上（0 = 不画线身）。
+                            // 「Milthm UI」的线身粗细按 Milthm 的 `lineHeadBase * 0.096774`
+                            // （整宽 0.124 本地单位时 ≈ 6.5 px），不受「纵向参考」影响。
+                            let thickness = (if milthm {
+                                res.milthm_fx_width * 2. * 0.096774
+                            } else if settings.line_reference_y_axis {
                                 0.0150 / res.aspect_ratio
                             } else {
                                 0.0100
@@ -555,7 +573,7 @@ impl JudgeLine {
             });
             if let JudgeLineKind::Paint(_, state) = &self.kind {
                 let guard = state.borrow_mut();
-                if guard.1 && res.config.render_line_extra && !res.pending_tint.get() {
+                if guard.1 && res.config.render_line_extra && !res.pending_tint.get() && line_in_filter {
                     let ctx = unsafe { get_internal_gl() }.quad_context;
                     let tex = guard.0.as_ref().unwrap().texture(ctx);
                     let top = 1. / res.aspect_ratio;
@@ -578,6 +596,8 @@ impl JudgeLine {
                 appear_before: f64::INFINITY,
                 invisible_time: f64::INFINITY,
                 draw_below: self.show_below,
+                fade_above: res.config.fade_above,
+                fade_below: res.config.fade_below,
                 incline_sin: self.incline.now_opt().map(|it| it.to_radians().sin()).unwrap_or_default(),
                 line_angle: self.fetch_rot(lines),
             };
@@ -646,11 +666,14 @@ impl JudgeLine {
                         // `not_judge` 的游标跳过），但「强制定位」採出来的洞还要再留
                         // `block_area_force_delay` 秒（默认 0.3）—— 见 `Note::render_force_linger`，
                         // 那里只推洞、不着色。
+                        if !res.depth_allowed(note.depth) {
+                            continue;
+                        }
                         let hold_running = match note.kind {
                             NoteKind::Hold { end_time, .. } => res.time <= end_time,
                             _ => false,
                         };
-                        if matches!(note.judge, JudgeStatus::Judged) && !hold_running && note.danger_death().0 <= 0. {
+                        if matches!(note.judge, JudgeStatus::Judged) && !hold_running {
                             note.render_force_linger(res, &mut config);
                             continue;
                         }
@@ -697,11 +720,14 @@ impl JudgeLine {
                             }
                             // 同上（判定线下方那一趟，方向已经镜像）：判定掉的音符（含已松手的 Hold）
                             // 不再绘制，但延后视窗里还要补推洞。
+                            if !res.depth_allowed(note.depth) {
+                                continue;
+                            }
                             let hold_running = match note.kind {
                                 NoteKind::Hold { end_time, .. } => res.time <= end_time,
                                 _ => false,
                             };
-                            if matches!(note.judge, JudgeStatus::Judged) && !hold_running && note.danger_death().0 <= 0. {
+                            if matches!(note.judge, JudgeStatus::Judged) && !hold_running {
                                 note.render_force_linger(res, &mut config);
                                 continue;
                             }
@@ -862,7 +888,7 @@ impl JudgeLine {
                         if !debug_text.is_empty() {
                             res.line_debug_labels.push(super::resource::LineDebugLabel {
                                 text: debug_text,
-                                model: *res.model_stack.last().unwrap(),
+                                model: res.chart_model() * *res.model_stack.last().unwrap(),
                                 size: res.config.chart_debug_line,
                                 color,
                             });

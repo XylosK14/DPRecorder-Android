@@ -5,7 +5,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 
 import { VSonner } from 'vuetify-sonner';
-import { invoke,   } from '@tauri-apps/api/core';
+import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 // 打开外部链接一律走 `./common` 的 `openExternal`（它转给 Rust 的 `open_external`）。
 // 不再用 `@tauri-apps/plugin-opener` 的 `openUrl`：它在 Windows 上从 Tauri 命令线程调
@@ -45,11 +45,11 @@ import { getCurrentWindow, ProgressBarStatus } from '@tauri-apps/api/window';
 import { getVersion } from '@tauri-apps/api/app';
 import { toast, openExternal } from './common';
 import { applyPhiTheme } from './design/theme';
-import { sectionGateState } from './config/sectionGate';
+import { sectionDisabled, sectionGateState } from './config/sectionGate';
 import TaskStrip from './components/TaskStrip.vue';
 import EditorWindow from './editor/EditorWindow.vue';
 import DebugWindow from './debugger/DebugWindow.vue';
-import { fullscreenKind } from './fullscreen';
+import { fullscreenKind, stage } from './fullscreen';
 import { pickActiveTask, useTasks } from './tasks';
 import { pageReady } from './pageLoad';
 import { PARTS, usePart, type PartId } from './parts';
@@ -193,7 +193,7 @@ interface RenderGroup extends RenderLeaf {
 
 const renderHero: RenderLeaf = { id: 'sec-chart-info', label: 'title.chart-info', icon: 'mdi-image-outline' };
 
-const renderGroups: RenderGroup[] = [
+const allRenderGroups: RenderGroup[] = [
   {
     id: 'grp-render',
     label: 'title.render-group',
@@ -207,9 +207,6 @@ const renderGroups: RenderGroup[] = [
       // 没有 sec-output / sec-performance 这两个 id
       { id: 'sec-params', label: 'title.params', icon: 'mdi-tune-variant' },
       { id: 'sec-audio', label: 'title.audio', icon: 'mdi-music-note' },
-      { id: 'sec-player', label: 'title.player', icon: 'mdi-account' },
-      // 多语言在渲染-更多里，做成三级菜单行（本组末尾这个二级分区「更多」里）
-      { id: 'sec-more-render', label: 'more', icon: 'mdi-dots-horizontal' },
     ],
   },
   {
@@ -219,6 +216,8 @@ const renderGroups: RenderGroup[] = [
     children: [
       { id: 'sec-render-item', label: 'render-item', icon: 'mdi-layers-outline' },
       { id: 'sec-chart-bg', label: 'title.background', icon: 'mdi-image-outline' },
+      // 「玩家」排在「界面」后面（顺序 = 页面顺序）
+      { id: 'sec-player', label: 'title.player', icon: 'mdi-account' },
       { id: 'sec-chart-key', label: 'title.keys', icon: 'mdi-music-note' },
       // 判定线分区紧跟在按键之后（顺序 = 页面顺序）
       { id: 'sec-chart-line', label: 'title.judge-line', icon: 'mdi-minus' },
@@ -227,15 +226,20 @@ const renderGroups: RenderGroup[] = [
       // 「谱面修改」这一页和 Editor 的谱面修改页是同一段控件（`../components/ConfigView.vue` 与
       // `./ChartModView.vue`），两边都能改，落盘的是同一份工作配置
       { id: 'sec-chart-mod', label: 'title.chart-mod', icon: 'mdi-pencil-ruler' },
-      // 「判定」与「谱面进水」都在本组末尾的「更多」分区里，不单列
+      // 「判定」「谱面进水」「罗马音 / 中文」都在本组末尾的「更多」分区里，不单列
       { id: 'sec-more-chart', label: 'more', icon: 'mdi-dots-horizontal' },
       // 本组最后的「谱面·调试」不列进左栏：它默认整块关着（纯界面总开关），只在页面上留一行标题。
     ],
   },
 ];
 
+const renderGroups = allRenderGroups;
+
 // 页面顺序：hero → 每个组 → 组里的叶子
-const renderOrder: RenderLeaf[] = [renderHero, ...renderGroups.flatMap((g) => [g as RenderLeaf, ...g.children])];
+const renderOrder = computed<RenderLeaf[]>(() => [
+  renderHero,
+  ...renderGroups.flatMap((g: RenderGroup) => [g as RenderLeaf, ...g.children]),
+]);
 
 const railCollapsed = useStorage<boolean>('navRailCollapsed', false);
 const activeSection = ref(renderHero.id);
@@ -319,8 +323,8 @@ function onAnyScroll() {
     const scroller = document.querySelector('.render-view__scroll');
     if (!scroller) return;
     const line = scroller.getBoundingClientRect().top + 28;
-    let current = renderOrder[0]!.id;
-    for (const s of renderOrder) {
+    let current = renderOrder.value[0]!.id;
+    for (const s of renderOrder.value) {
       const el = anchorEl(s.id);
       if (el && el.getBoundingClientRect().top <= line) current = s.id;
     }
@@ -334,6 +338,33 @@ window.goto = (name: string) => {
 
 function appClose() {
   appWindow.close();
+}
+
+/** 渲染中关窗口的确认框：后端拦下 `CloseRequested` 后发 `close-render-confirm`，这里弹。 */
+const closeRenderDialog = ref(false);
+/** 点了「确定」之后到进程退出之间，按钮先禁掉，避免连点 */
+const closeRenderExiting = ref(false);
+
+/** 确认退出：先取消正在跑的任务（`cancel_task` 会 kill 渲染子进程），再留一点时间退出。 */
+async function confirmExitDuringRender() {
+  closeRenderExiting.value = true;
+  const active = pickActiveTask(tasks.value);
+  if (active) {
+    try {
+      await invoke('cancel_task', { id: active.id });
+    } catch (e) {
+      console.error('Error cancelling render before exit:', e);
+    }
+  }
+  // `cancel_task` 只置标志，渲染侧 50ms 轮询里才 kill 子进程 —— 给它一点时间收掉再退
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  try {
+    await invoke('exit_program', { code: 0 });
+  } catch (e) {
+    // 退不出去就把按钮放开，至少还能继续渲染或再点一次
+    closeRenderExiting.value = false;
+    console.error('Error exiting program:', e);
+  }
 }
 
 function appMinimize() {
@@ -368,6 +399,41 @@ const ffmpegDlPercent = computed(() => {
 
 /** 点过「取消」还没收尾的那一小段时间：按钮转圈、不让人连点 */
 const ffmpegCancelling = ref(false);
+
+// ---------------------------------------------------------------- 更新提醒
+/** GitHub 最新 release 比当前版本新时才有值；查询失败或已是最新都是 `null`。 */
+interface UpdateInfo {
+  version: string;
+  url: string;
+  notes: string;
+}
+const pendingUpdate = ref<UpdateInfo | null>(null);
+/** 更新内容弹窗：查到了新版本就自动弹出，标题栏的小标签点开也能再看。 */
+const updateDialog = ref(false);
+
+/** release 说明（GitHub 上没填说明时给一句兜底）。 */
+const updateNotes = computed(() => pendingUpdate.value?.notes.trim() || t('update-no-notes'));
+
+/**
+ * 启动时查一次最新版本。只提示、不下载：真正的自动更新要 updater 插件 + 签名 + CI，
+ * 这里只让用户知道「有新版本，去 release 页下载」。
+ */
+async function checkForUpdate() {
+  try {
+    const info = await invoke<UpdateInfo | null>('check_update');
+    if (info) {
+      pendingUpdate.value = info;
+      updateDialog.value = true;
+    }
+  } catch (error) {
+    // 查询失败按「没有更新」处理：不能因为 GitHub 连不上就让启动流程报错
+    console.error('Error checking update:', error);
+  }
+}
+
+function openUpdatePage() {
+  if (pendingUpdate.value) void openExternal(pendingUpdate.value.url);
+}
 
 /**
  * 自动下一份 FFmpeg 并放到程序目录。
@@ -464,7 +530,15 @@ onMounted(async () => {
       }
     }
   );
+  // 渲染中关主窗口：后端拦下 CloseRequested 后发这个事件，弹应用内确认框（与任务页的取消询问同款）。
+  // 确认后先取消当前任务 —— `cancel_task` 会 kill 渲染子进程；不取消的话父进程一退，
+  // 子进程会留在后台继续渲染，而它的进度再也没人接手。
+  await listen('close-render-confirm', () => {
+    closeRenderDialog.value = true;
+  });
   ensureFFmpeg();
+  // 更新检查放在后台跑，不 await：GitHub 慢或连不上时不能拖住界面
+  void checkForUpdate();
   try {
     appVersion.value = await getVersion();
   } catch (error) {
@@ -520,6 +594,15 @@ onUnmounted(() => {
         <img src="./assets/favicon.png" alt="icon" class="phi-titlebar__logo" />
         <span class="phi-titlebar__name">DPRecorder</span>
         <span v-if="appVersion" class="phi-titlebar__version">v{{ appVersion }}</span>
+        <button
+          v-if="pendingUpdate"
+          class="phi-titlebar__update"
+          type="button"
+          :title="t('update-available-title')"
+          @click="openUpdatePage"
+        >
+          {{ t('update-available', { version: pendingUpdate.version }) }}
+        </button>
       </div>
       <div class="phi-parts" role="tablist">
         <button
@@ -578,7 +661,11 @@ onUnmounted(() => {
             <template v-for="group in renderGroups" :key="group.id">
               <button
                 class="phi-nav__item phi-nav__item--sub phi-nav__item--group"
-                :class="{ 'phi-nav__item--active': activeSection === group.id }"
+                :class="{
+                  'phi-nav__item--active': activeSection === group.id,
+                  // 整组失效（渲染页未导入谱面）时和分区总开关没勾一样变灰
+                  'phi-nav__item--gated-off': sectionDisabled(group.id),
+                }"
                 type="button"
                 @click="toggleGroup(group.id)"
               >
@@ -598,7 +685,7 @@ onUnmounted(() => {
                 :class="{
                   'phi-nav__item--active': activeSection === leaf.id,
                   // 二级分区总开关没勾时整项变灰（状态由 PhiSection 登记，见 config/sectionGate.ts）
-                  'phi-nav__item--gated-off': sectionGateState(leaf.id) === 'off',
+                  'phi-nav__item--gated-off': sectionGateState(leaf.id) === 'off' || sectionDisabled(leaf.id),
                 }"
                 type="button"
                 @click="scrollToSection(leaf.id)"
@@ -692,7 +779,7 @@ onUnmounted(() => {
       <v-card class="log-card-window">
         <v-card-title v-t="t('ffmpeg-not-found')"> </v-card-title>
         <v-card-text>
-          <div class="block whitespace-pre overflow-auto log-card-msg select wrap" style="max-height: 60vh; white-space: pre-wrap">{{ t('ffmpeg-not-found-detail') }}</div>
+          <div class="block whitespace-pre overflow-auto log-card-msg log-card-msg-ui select wrap" style="max-height: 60vh; white-space: pre-wrap">{{ t('ffmpeg-not-found-detail') }}</div>
         </v-card-text>
         <v-card-actions class="justify-end">
           <v-btn variant="text" @click="retryDownloadFFmpeg" :loading="ffmpegDownloading" v-t="t('try-download')"></v-btn>
@@ -714,24 +801,80 @@ onUnmounted(() => {
       </v-card>
     </v-dialog>
 
-    <!-- 移动端独占全屏：Teleport 到 body 脱离 #app 的缩放，组件按真实视口 100vh 铺满 -->
+    <!-- 移动端独占全屏：Teleport 到 body 脱离 #app 的缩放，里面按「逻辑画布 = 屏幕 / 缩放比」
+         重新铺一块与屏幕同比例的画布，编辑器/调试器按这块画布排版，不拉伸也不裁切 -->
     <Teleport to="body">
       <div v-if="fullscreenKind" class="dpr-fullscreen">
-        <EditorWindow v-if="fullscreenKind === 'editor'" />
-        <DebugWindow v-else-if="fullscreenKind === 'debugger'" />
+        <div
+          class="dpr-stage"
+          :style="{
+            width: `${stage.width}px`,
+            height: `${stage.height}px`,
+            transform: `scale(${stage.scale})`,
+          }"
+        >
+          <EditorWindow v-if="fullscreenKind === 'editor'" />
+          <DebugWindow v-else-if="fullscreenKind === 'debugger'" />
+        </div>
       </div>
     </Teleport>
+    <!-- 更新提醒：格式与「未找到 FFmpeg」那个弹窗一致 —— 标题、正文、右下角两个按钮。
+         查到新版本时自动弹出；点了「稍后」之后，标题栏上的小标签还能再打开它。 -->
+    <v-dialog v-model="updateDialog" width="auto" min-width="400px" class="log-card-bg">
+      <v-card class="log-card-window">
+        <v-card-title>{{ t('update-found-title', { version: pendingUpdate?.version ?? '' }) }}</v-card-title>
+        <v-card-text>
+          <div class="block whitespace-pre overflow-auto log-card-msg log-card-msg-ui select wrap" style="max-height: 50vh; white-space: pre-wrap">{{ updateNotes }}</div>
+        </v-card-text>
+        <v-card-actions class="justify-end">
+          <v-btn variant="text" @click="updateDialog = false" v-t="t('update-later')"></v-btn>
+          <v-btn color="btn" class="hover-scale" variant="text" @click="openUpdatePage" v-t="t('update-download')"></v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+    <!-- 渲染中关窗口：后端拦下关闭请求后发 `close-render-confirm`，弹窗格式与任务页的取消询问一致 -->
+    <v-dialog v-model="closeRenderDialog" width="auto" min-width="400px" class="log-card-bg">
+      <v-card class="log-card-only-window">
+        <v-card-title v-t="t('close-render-title')"> </v-card-title>
+        <v-card-text>
+          <div class="block whitespace-pre overflow-auto">{{ t('close-render-body') }}</div>
+        </v-card-text>
+        <v-card-actions class="justify-end">
+          <v-btn class="hover-scale" variant="text" :disabled="closeRenderExiting" @click="closeRenderDialog = false" v-t="t('cancel')"></v-btn>
+          <v-btn class="hover-scale" variant="text" :loading="closeRenderExiting" @click="confirmExitDuringRender" v-t="t('confirm')"></v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
   </v-app>
 </template>
 
 <style>
-/* 独占全屏：Teleport 到 body，相对真实视口铺满，不参与 #app 的 transform 缩放 */
+/* 独占全屏：Teleport 到 body，相对真实视口铺满，不参与 #app 的 transform 缩放。
+   里面再放一块「逻辑画布」（尺寸与缩放比见 fullscreen.ts 的 stage）：
+   编辑器按这块画布排版，画布比例跟着屏幕走，缩放到正好铺满，不拉伸、不裁切。 */
 .dpr-fullscreen {
   position: fixed;
   inset: 0;
   z-index: 4000;
   background: #01030b;
   overflow: hidden;
+}
+
+.dpr-stage {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: top left;
+  display: flex;
+}
+
+/* 两个窗口的根都用 100vh 铺底（独立窗口里那是屏幕高）；在缩放画布里必须换成 100%，
+   否则只填到画布的一小条，底下留空。 */
+.dpr-stage > .editor-window,
+.dpr-stage > .dbg {
+  width: 100%;
+  height: 100% !important;
+  min-height: 0 !important;
 }
 /* ============================================================
    外壳：标题栏 + 侧栏 + 内容区
@@ -808,6 +951,28 @@ html {
   font-weight: 400;
   color: var(--phi-label-caption);
   letter-spacing: 0.02em;
+}
+
+/* 有新版本时标题栏上的小标签：点开看更新内容。
+   颜色用绿色（--phi-success）与渲染状态区分，字体与界面一致；不做位移 */
+.phi-titlebar__update {
+  margin-left: var(--phi-space-2);
+  padding: 1px 8px;
+  border: 1px solid var(--phi-success);
+  border-radius: var(--phi-radius-pill);
+  background: transparent;
+  color: var(--phi-success);
+  font-family: var(--phi-font-family);
+  /* 与标题栏左边的版本号同一号字 */
+  font-size: 0.72rem;
+  line-height: 18px;
+  cursor: pointer;
+  app-region: no-drag;
+  -webkit-app-region: no-drag;
+}
+
+.phi-titlebar__update:hover {
+  background: color-mix(in srgb, var(--phi-success) 14%, transparent);
 }
 
 .phi-titlebar__spacer {
@@ -1090,7 +1255,9 @@ html {
    状态由 PhiSection 登记到 src/config/sectionGate.ts，这里只读；点击照常滚动跳转。
    放在 --active 规则之后，好让「正高亮但没启用」的项也是灰的。 */
 .phi-nav__item--leaf.phi-nav__item--gated-off,
-.phi-nav__item--leaf.phi-nav__item--gated-off .mdi {
+.phi-nav__item--leaf.phi-nav__item--gated-off .mdi,
+.phi-nav__item--group.phi-nav__item--gated-off,
+.phi-nav__item--group.phi-nav__item--gated-off .mdi {
   color: var(--phi-label-tertiary);
 }
 

@@ -13,7 +13,7 @@ import { useI18n } from 'vue-i18n';
 useI18n();
 const { t } = useI18n();
 
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { DEFAULT_APP_CONFIG, type AppConfig } from './model';
 import * as dialog from '@tauri-apps/plugin-dialog';
@@ -27,6 +27,7 @@ import PhiGroup from './components/PhiGroup.vue';
 import BilibiliIcon from './components/BilibiliIcon.vue';
 import { useStorage } from '@vueuse/core';
 import { finishPageLoad } from './pageLoad';
+import { resetWorkingConfig } from './config/workingConfig';
 
 // 「PEZ 默认打开方式」那一行左侧的图标：就是程序自己的图标（窗口图标也来自这张图），
 // 所以关联出去的文件图标与程序图标永远一致。
@@ -81,15 +82,11 @@ function normalizeConfig() {
 }
 
 /* ---------------------- 改一下就自动保存 ----------------------
-   改完立刻自己落盘、也不用再点一次，所以标题右边那枚保存图标已经删了
-   （`saveConfig()` 还留着：重置对话框那颗「确认」要它，
-   那条路径需要「校验 + 立刻落盘」）。
-   两处刻意与 `saveConfig()` 不同：
-     - **不弹**校验失败 / 保存成功的 toast（字段错误本来就显示在控件下面），
-     - 保存后**不回读**（`updateConfig()` 回读会让下面的 watch 再触发一次，白转一圈）。
-   `autosaveStarted` 只在首屏把配置读回来之后才打开 —— 否则 `updateConfig()` 那一次赋值
+   改完立刻落盘、不弹校验失败或保存成功的 toast（字段错误显示在控件下面），保存后也不回读
+   （`updateConfig()` 回读会让下面的 watch 再触发一次）。
+   `autosaveStarted` 只在首屏把配置读回来之后才打开，否则 `updateConfig()` 那一次赋值
    自己就会先存一遍。
-   这里不再做防抖：早先攒 600ms 再存，用户在延迟窗口里切页面/关窗口就会丢掉最后一次改动。 */
+   这里不做防抖：切页面或关窗口时，延迟窗口里的最后一次改动会丢。 */
 let autosaveStarted = false;
 
 async function autoSaveConfig() {
@@ -282,51 +279,13 @@ const ffmpegPathShown = computed({
   set: (value: string) => { config.value.ffmpegPath = value || null; },
 });
 
-async function saveConfig() {
-  if (!(await form.value!.validate()).valid) {
-    toast(t('has-error'), 'error');
-    return null;
-  }
-  if (config.value.outputDir) {
-    try {
-      await invoke('test_output_dir', { dir: config.value.outputDir });
-    } catch (e) {
-      toastError(e);
-      return null;
-    }
-  }
-  normalizeConfig();
-
-  try {
-    await invoke('save_config', { config: config.value });
-  } catch (e) {
-    toastError(e);
-  }
-
-  updateConfig();
-  // 这条路只剩「重置 → 确认」在用，重置成功不必再弹一条绿色「保存成功」
-  // （失败时的红字由上面两条 catch 负责）。
-}
-
 const resetDialog = ref(false);
-/* 「重置」现在只有一个按钮：确认后把**写死的默认值**（`DEFAULT_APP_CONFIG`，不去读配置文件）
-   直接填回设置，再走一遍 `saveConfig()` 立刻落盘 —— 不再等自动保存那 600ms 防抖，所以旧的
-   两个选项（仅重置配置 / 重置并保存所有配置）合并成了一个。`saveConfig()` 自带表单校验与
-   输出目录检查，失败时只弹错误提示、不写文件。 */
-async function resetConfig() {
-  // 浅拷贝：`DEFAULT_APP_CONFIG` 里的值都是字符串/布尔/null，直接赋同一个对象会让之后
-  // 在界面上改设置时把那份「写死的默认值」本身改掉（下次重置就不是默认值了）。
-  config.value = { ...DEFAULT_APP_CONFIG };
-  // 这一组里还有两项**纯界面偏好**（存 localStorage、不进 `config.toml`，见下面的
-  // `listExpand` / `stripWidth`）：重置如果放着它们不管，用户会看到重置完开关还是关的、
-  // 滑杆还停在原来那格。所以一并填回各自的默认值（✅ / 15）。
-  listExpand.value = LIST_EXPAND_DEFAULT;
-  stripWidth.value = STRIP_WIDTH_DEFAULT;
-  nextTick(() => {
-    form.value?.resetValidation();
-  });
+/* 「重置」按钮只重置配置页：清掉渲染页保存在 localStorage 的工作配置，下次进入渲染页时
+   按出厂默认值重新初始化；设置页自己的配置（`config.toml` 与两项界面偏好 `listExpand` /
+   `stripWidth`）保持原样。 */
+function resetConfig() {
+  resetWorkingConfig();
   resetDialog.value = false;
-  await saveConfig();
 }
 
 async function selectDir(title: string) {
@@ -436,6 +395,38 @@ function openAppendantDir() {
 /** 打开「日志」文件夹：后端 `open_log_folder`（不存在时先建出来）。 */
 function openLogDir() {
   invoke('open_log_folder').catch(toastError);
+}
+
+/* ---------------------- 诊断 ---------------------- */
+
+/** 诊断表（键值对，后端 `get_diagnostics` 收集）。只点按钮才去问 —— 每项都要起一个探测进程，
+ *  设成进页面就拉会拖慢打开设置页。 */
+const diagnosticsRows = ref<readonly [string, string][]>([]);
+const diagnosticsLoading = ref(false);
+const diagnosticsSaving = ref(false);
+
+async function refreshDiagnostics() {
+  diagnosticsLoading.value = true;
+  try {
+    diagnosticsRows.value = await invoke<[string, string][]>('get_diagnostics');
+  } catch (e) {
+    toastError(e);
+  } finally {
+    diagnosticsLoading.value = false;
+  }
+}
+
+/** 写一份「环境诊断」报告到日志目录：成功时也能点，用来和失败时的报告做对照。 */
+async function writeDiagnosticsReport() {
+  diagnosticsSaving.value = true;
+  try {
+    const path = await invoke<string>('write_diagnostics_report');
+    toast(t('diagnostics-report-saved', { path }), 'success');
+  } catch (e) {
+    toastError(e);
+  } finally {
+    diagnosticsSaving.value = false;
+  }
 }
 
 /** 「PEZ 默认打开方式」里那枚「关联到当前程序」。
@@ -611,6 +602,12 @@ const upstreamProjects = [
   { repo: 'Phira-Pro/Phira-Pro', url: 'https://github.com/Phira-Pro/Phira-Pro', desc: 'about-proj-phira-pro' },
   { repo: 'TeamFlos/phira-render', url: 'https://github.com/TeamFlos/phira-render', desc: 'about-proj-phira-render' },
   { repo: '2278535805/Phi-Recorder', url: 'https://github.com/2278535805/Phi-Recorder', desc: 'about-proj-phi-recorder' },
+  // Rizline 谱面渲染器（MIT）：`DPS/dps/src/rizline/` 由它移植
+  { repo: 'CHCAT1320/re-ch-rzl-rust', url: 'https://github.com/CHCAT1320/re-ch-rzl-rust', desc: 'about-proj-re-ch-rzl-rust' },
+  // Milthm 渲染器（GPL-3.0）：Milthm UI 的 HUD、判定线、命中特效与背景处理参考它
+  { repo: 'Maturing-Etern/Mil-Recorder', url: 'https://github.com/Maturing-Etern/Mil-Recorder', desc: 'about-proj-mil-recorder' },
+  // PhiZone 播放器（MPL-2.0）：内置片段着色器与自定义着色器约定取自它
+  { repo: 'PhiZone/player', url: 'https://github.com/PhiZone/player', desc: 'about-proj-phizone-player' },
 ];
 
 /** 上游依赖里的自定义 fork（`NOTICE` 第 1 节末尾那四个，都在 `github.com/2278535805/` 下） */
@@ -652,32 +649,32 @@ const forkedDeps = [
                    会让同一个开关夹在两个文本框中间，看不出哪些是勾选项。 -->
               <!-- 「输出日志到控制台」开关：关掉只影响人看的那个终端（信息与调试不打，警告与错误
                    照打），日志文件与渲染页的「输出」面板都还是全的。切换后立刻生效、不用重启。 -->
-              <CfgSwitch :label="t('print-stderr')" :tip="t('print-stderr-tip')" v-model="config.printStderr"></CfgSwitch>
+              <CfgSwitch :label="t('print-stderr')" :tip="t('print-stderr-tip')" :default="DEFAULT_APP_CONFIG.printStderr" v-model="config.printStderr"></CfgSwitch>
               <!-- 「输出预览性能到控制台」：预览窗口里每秒一行的帧率（AVG / NOW / MIN）。
                    跟上面那条分开：这是量性能用的诊断输出，默认关着。改完下次开预览时生效。 -->
-              <CfgSwitch :label="t('print-preview-stats')" :tip="t('print-preview-stats-tip')" v-model="config.printPreviewStats"></CfgSwitch>
+              <CfgSwitch :label="t('print-preview-stats')" :tip="t('print-preview-stats-tip')" :default="DEFAULT_APP_CONFIG.printPreviewStats" v-model="config.printPreviewStats"></CfgSwitch>
 
-              <CfgSwitch :label="t('list-expand')" :tip="t('list-expand-tip')" v-model="listExpand"></CfgSwitch>
-              <CfgSwitch :label="t('preview-fullscreen')" :tip="t('preview-fullscreen-tip')" v-model="config.previewFullscreen"></CfgSwitch>
+              <CfgSwitch :label="t('list-expand')" :tip="t('list-expand-tip')" v-model="listExpand" :default="LIST_EXPAND_DEFAULT"></CfgSwitch>
+              <CfgSwitch :label="t('preview-fullscreen')" :tip="t('preview-fullscreen-tip')" :default="DEFAULT_APP_CONFIG.previewFullscreen" v-model="config.previewFullscreen"></CfgSwitch>
               <!-- 「日志」文件夹：运行日志按天写在这里（`<程序目录>/logs/dpr-YYYY-MM-DD.log`），
                    程序目录不可写时退回数据目录下的那一份。目录跟着程序走、不给改，
                    所以只读显示、点图标打开。 -->
-              <CfgField :label="t('log-path')" :tip="t('log-path-tip')">
+              <CfgField :label="t('log-path')" :tip="t('log-path-tip')" :default="'程序目录/logs'">
                 <v-text-field class="settings-path--default" readonly density="compact" hide-details="auto" v-model="logDirShown" :title="logDir" append-inner-icon="mdi-folder-open" @click:append-inner="openLogDir" @contextmenu="openLogDir"></v-text-field>
               </CfgField>
               <!-- 「资源包」文件夹：放资源包的地方就在程序旁边
                    （`<程序目录>/respack`，和 output / config 一个待遇），所以框里写 `.\respack`、
                    悬停提示给完整路径。这格不给改（目录固定），文字按常灰处理。 -->
-              <CfgField :label="t('respack-path')" :tip="t('folder-tip')">
+              <CfgField :label="t('respack-path')" :tip="t('folder-tip')" :default="'程序目录/respack'">
                 <v-text-field class="settings-path--default" readonly density="compact" hide-details="auto" v-model="respackDirShown" :title="respackDir" append-inner-icon="mdi-folder-open" @click:append-inner="openRespackDir" @contextmenu="openRespackDir"></v-text-field>
               </CfgField>
               <!-- 「附带资源包」文件夹：皮肤包与 Minecraft 材质由用户自己下载后放进这里，
                    目录同样固定在程序旁边，所以只读显示、文字按常灰处理。 -->
-              <CfgField :label="t('appendant-path')" :tip="t('appendant-path-tip')">
+              <CfgField :label="t('appendant-path')" :tip="t('appendant-path-tip')" :default="'程序目录/appendant'">
                 <v-text-field class="settings-path--default" readonly density="compact" hide-details="auto" v-model="appendantDirShown" :title="appendantDir" append-inner-icon="mdi-folder-open" @click:append-inner="openAppendantDir" @contextmenu="openAppendantDir"></v-text-field>
               </CfgField>
               <!-- 临时目录的根：DPR 的中间产物写在 `DPR` 子目录，DPE 的谱面缓存在 `DPE` 子目录。 -->
-              <CfgField :label="t('temp-dir')" :tip="t('temp-dir-tip')">
+              <CfgField :label="t('temp-dir')" :tip="t('temp-dir-tip')" :default="DEFAULT_APP_CONFIG.tempDir">
                 <v-text-field :class="{ 'settings-path--default': !config.tempDir }" readonly density="compact" hide-details="auto" v-model="tempDirShown" :title="tempDirFull" @contextmenu="openTempDir">
                   <template #append-inner>
                     <v-icon :title="t('folder-tip')" :aria-label="t('folder-tip')" @click="selectTempDir">mdi-folder-open</v-icon>
@@ -691,13 +688,13 @@ const forkedDeps = [
             <div class="cfg-grid">
               <!-- 「RPE 目录」这一项**暂时隐藏**：RPE 谱面列表那条路先不放出来，
                    代码原样留着，要恢复就把 v-if 去掉（下面 `selectRpeDir` 等也一起恢复使用）。 -->
-              <CfgField v-if="false" :label="t('rpe-dir')" :tip="t('folder-tip')">
+              <CfgField v-if="false" :label="t('rpe-dir')" :tip="t('folder-tip')" :default="DEFAULT_APP_CONFIG.rpeDir">
                 <v-text-field clearable density="compact" hide-details="auto" v-model="config.rpeDir" :title="t('folder-tip')" append-inner-icon="mdi-folder-open" @click:append-inner="selectRpeDir" @contextmenu="openInFolder(config.rpeDir)"></v-text-field>
               </CfgField>
               <!-- 三个「路径」字段排在一行，**FFmpeg 路径排第一**：三项里只有它指向程序
                    文件夹之外的东西（装在哪台机器就得指哪台），另外两格都住在 exe 所在文件夹里，
                    所以框里写相对写法 `.\output` / `.\config\presets.toml`，完整路径留给悬停提示。 -->
-              <CfgField :label="t('ffmpeg-path')">
+              <CfgField :label="t('ffmpeg-path')" :tip="t('ffmpeg-path-tip')" :default="DEFAULT_APP_CONFIG.ffmpegPath">
                 <!-- 只读、无 ✕、悬停看完整路径（对齐「预设配置文件路径」那格），
                      文件夹图标上挂 `folder-tip` 提示（外层 title 让给路径了，见 #append-inner 插槽）。
                      注意 title 用的是**显示值**（老配置里的 `...\ffmpeg.exe` 会先被 `asFFmpegDir` 抹成目录）。
@@ -708,7 +705,7 @@ const forkedDeps = [
                   </template>
                 </v-text-field>
               </CfgField>
-              <CfgField :label="t('output-dir')" :tip="t('folder-tip')">
+              <CfgField :label="t('output-dir')" :tip="t('folder-tip')" :default="DEFAULT_APP_CONFIG.outputDir">
                 <!-- 格式对齐「预设配置文件路径」那格：只读、没有 ✕ 清除按钮、
                      悬停在文字上看完整路径。所以原来「一个 title 给整个框」的做法拆成两层：
                      title = `outputDirFull`（完整路径），框里写 `outputDirShown`（`.\output` 这种相对形态）。
@@ -727,24 +724,24 @@ const forkedDeps = [
                    不能按「还没有自建预设时才灰」来做 —— 已经有预设时它会是白的。
                    框里写相对写法（`configDirShown`）、`:title` 挂完整路径 ——
                    打包后文件夹挪位置也不会显示上一台机器的绝对路径。 -->
-              <CfgField :label="t('preset-file')" :tip="t('folder-tip')">
+              <CfgField :label="t('preset-file')" :tip="t('folder-tip')" :default="'程序目录/config'">
                 <v-text-field class="settings-path--default" readonly density="compact" hide-details="auto" v-model="configDirShown" :title="configDirFull" append-inner-icon="mdi-folder-open" @click:append-inner="openConfigDir" @contextmenu="openConfigDir"></v-text-field>
               </CfgField>
 
-              <CfgField :label="t('encoder-avc')" :tip="t('encoder-tip')">
-                <v-text-field clearable density="compact" hide-details="auto" v-model="config.encoderAvc" :title="t('encoder-tip')" :append-inner-icon="getEncoderIcon" @click:append-inner="getEncoder(false)" @contextmenu="testEncoderAvc"></v-text-field>
+              <CfgField :label="t('encoder-avc')" :tip="t('encoder-tip')" :default="DEFAULT_APP_CONFIG.encoderAvc">
+                <v-text-field clearable density="compact" hide-details="auto" v-model="config.encoderAvc" :append-inner-icon="getEncoderIcon" @click:append-inner="getEncoder(false)" @contextmenu="testEncoderAvc"></v-text-field>
               </CfgField>
-              <CfgField :label="t('encoder-hevc')" :tip="t('encoder-tip')">
-                <v-text-field clearable density="compact" hide-details="auto" v-model="config.encoderHevc" :title="t('encoder-tip')" :append-inner-icon="getEncoderIcon" @click:append-inner="getEncoder(true)" @contextmenu="testEncoderHevc"></v-text-field>
+              <CfgField :label="t('encoder-hevc')" :tip="t('encoder-tip')" :default="DEFAULT_APP_CONFIG.encoderHevc">
+                <v-text-field clearable density="compact" hide-details="auto" v-model="config.encoderHevc" :append-inner-icon="getEncoderIcon" @click:append-inner="getEncoder(true)" @contextmenu="testEncoderHevc"></v-text-field>
               </CfgField>
               <!-- 「显示详细日志」这条**入口隐藏**：开关本体、locale 里的两个键、以及后端读
                    `config.showDetailedLog` 全都原样留着 —— 旧配置里存过 false 也不会被改写，
                    想改直接编辑 `config.toml`。要恢复就把下面的 v-if="false" 去掉。 -->
-              <CfgSwitch v-if="false" :label="t('show-detailed-log')" :tip="t('show-detailed-log-tip')" v-model="config.showDetailedLog"></CfgSwitch>
+              <CfgSwitch v-if="false" :label="t('show-detailed-log')" :tip="t('show-detailed-log-tip')" :default="DEFAULT_APP_CONFIG.showDetailedLog" v-model="config.showDetailedLog"></CfgSwitch>
               <!-- 「显示隐藏选项」：这一条本身也要先被露出来 —— Ctrl+Shift+点击左栏的「设置」才出现，
                    之后按 localStorage 记着。勾上后「渲染」页末尾才会多出「谱面·调试」分区。 -->
-              <CfgSwitch v-if="debugRevealed" :label="t('show-debug')" :tip="t('show-debug-tip')" v-model="debugEnabled"></CfgSwitch>
-              <CfgSwitch v-if="debugEnabled" :label="t('enable-play-button')" :tip="t('enable-play-button-tip')" v-model="config.enablePlayButton"></CfgSwitch>
+              <CfgSwitch v-if="debugRevealed" :label="t('show-debug')" :tip="t('show-debug-tip')" v-model="debugEnabled" :default="false"></CfgSwitch>
+              <CfgSwitch v-if="debugEnabled" :label="t('enable-play-button')" :tip="t('enable-play-button-tip')" :default="DEFAULT_APP_CONFIG.enablePlayButton" v-model="config.enablePlayButton"></CfgSwitch>
               <!-- 「高性能模式」：它跟上面那个「默认展开侧边栏」是两回事：那一个是纯界面偏好（存
                    localStorage），这个是 app 配置项（写进 `config.toml`），由后端在提交渲染 /
                    游玩时注入那个渲染进程 —— 值落在 `config.highPerformance`。
@@ -754,12 +751,12 @@ const forkedDeps = [
                    要恢复就把下面的 `v-if="false"` 去掉。隐藏期间想用这个模式，直接编辑
                    应用配置 `config.toml` 里的 `highPerformance = true`（设置页不做任何改写，
                    手动改的值也不会被存回去时抹掉）。 -->
-              <CfgSwitch v-if="false" :label="t('high-performance')" :tip="t('high-performance-tip')" v-model="config.highPerformance"></CfgSwitch>
-              <CfgSlider :label="t('strip-width')" :tip="t('strip-width-tip')" :min="15" :max="100" :step="1" v-model="stripWidth"></CfgSlider>
+              <CfgSwitch v-if="false" :label="t('high-performance')" :tip="t('high-performance-tip')" v-model="config.highPerformance" field="highPerformance"></CfgSwitch>
+              <CfgSlider :label="t('strip-width')" :tip="t('strip-width-tip')" :min="15" :max="100" :step="1" unit="%" range="15~100" :default="STRIP_WIDTH_DEFAULT" v-model="stripWidth"></CfgSlider>
               <!-- 「PEZ 默认打开方式」：把 .pez 关联到当前程序。图标直接用程序自己的
                    （`assets/favicon.png`），改图标时这里跟着变，不用另存一枚。
                    Windows 有「用户选择」时默认值改不动，按钮会把人送到系统默认应用页。 -->
-              <CfgField :label="t('pez-default')" :tip="t('pez-default-tip')">
+              <CfgField :label="t('pez-default')" :tip="t('pez-default-tip')" :default="null">
                 <div class="settings-pez">
                   <img class="settings-pez__icon" :src="pezIcon" :alt="t('pez-default')" />
                   <v-btn size="small" variant="tonal" color="primary" @click="applyPezAssociation">{{ t('pez-default-apply') }}</v-btn>
@@ -772,8 +769,31 @@ const forkedDeps = [
           <PhiGroup id="grp-setting-dpe" :title="t('settings-dpe')" plain>
             <div class="cfg-grid">
               <!-- DPE 的输出目录：位置固定在程序旁边，不给改，所以只读显示。 -->
-              <CfgField :label="t('dpe-output-dir')" :tip="t('dpe-output-dir-tip')">
+              <CfgField :label="t('dpe-output-dir')" :tip="t('dpe-output-dir-tip')" :default="'程序目录/dpe'">
                 <v-text-field class="settings-path--default" readonly density="compact" hide-details="auto" v-model="dpeOutputDirShown" :title="dpeOutputDir" append-inner-icon="mdi-folder-open" @click:append-inner="openDpeOutputDir" @contextmenu="openDpeOutputDir"></v-text-field>
+              </CfgField>
+            </div>
+          </PhiGroup>
+
+          <!-- 诊断：这台机器上跑的是什么、日志与报告在哪、输出盘还剩多少，一次列清楚。
+               右上两枚按钮：刷新（重新收集）/ 生成报告（写进日志目录，成功时也能点，
+               和失败时的报告做对照）。 -->
+          <PhiGroup id="grp-diagnostics" :title="t('diagnostics')" plain>
+            <template #actions>
+              <div class="settings-actions">
+                <v-btn icon="mdi-refresh" variant="text" size="small" :loading="diagnosticsLoading" :title="t('diagnostics-refresh')" @click="refreshDiagnostics"></v-btn>
+                <v-btn icon="mdi-file-document-outline" variant="text" size="small" :loading="diagnosticsSaving" :title="t('diagnostics-report')" @click="writeDiagnosticsReport"></v-btn>
+              </div>
+            </template>
+            <div class="cfg-grid">
+              <CfgField :tip="t('diagnostics-info-tip')" full>
+                <div v-if="diagnosticsRows.length" class="diagnostics-list">
+                  <div v-for="row in diagnosticsRows" :key="row[0]" class="diagnostics-row">
+                    <span class="diagnostics-key">{{ row[0] }}</span>
+                    <span class="diagnostics-value user-select">{{ row[1] }}</span>
+                  </div>
+                </div>
+                <p v-else class="about-hint">{{ diagnosticsLoading ? t('diagnostics-loading') : t('diagnostics-empty') }}</p>
               </CfgField>
             </div>
           </PhiGroup>
@@ -1072,6 +1092,35 @@ const forkedDeps = [
   margin: 0;
   font-size: 0.9rem;
   color: var(--phi-static-bluish-00);
+}
+
+/* 诊断表：左边键、右边值，值允许换行（路径与显卡型号都很长）。
+   键用次一级的灰色，值用正文白 —— 一眼能扫出是哪一项、读的是什么。 */
+.diagnostics-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+}
+
+.diagnostics-row {
+  display: flex;
+  gap: var(--phi-space-2);
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+
+.diagnostics-key {
+  flex: 0 0 auto;
+  min-width: 7rem;
+  color: var(--phi-static-bluish-00);
+}
+
+.diagnostics-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--phi-static-white-00);
+  overflow-wrap: anywhere;
 }
 
 .about-hint--gap {

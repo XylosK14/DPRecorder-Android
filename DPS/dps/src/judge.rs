@@ -1,6 +1,6 @@
 use crate::{
-    config::Config,
-    core::{BadNote, Chart, NOTE_WIDTH_RATIO_BASE, Note, NoteKind, Point, Resource, Vector, block_touch_blocked},
+    config::{Config, CustomJudgeWindows},
+    core::{BadNote, Chart, NOTE_WIDTH_RATIO_BASE, Note, NoteKind, Point, Resource, Vector, block_touch_blocked, touch_inset_world},
     ext::{NotNanExt, get_viewport},
     score::{plan_lead, PlanJudgement},
 };
@@ -15,13 +15,162 @@ use sasa::{PlaySfxParams, Sfx};
 use serde::Serialize;
 use std::{cell::RefCell, collections::HashMap, num::FpCategory};
 
-pub const FLICK_SPEED_THRESHOLD: f32 = 0.8;
+/// 「宽判」的时间范围（秒，开区间）：蓝键 / 长条头部的 Perfect / Good / Bad。
 pub const LIMIT_PERFECT: f64 = 0.08;
 pub const LIMIT_GOOD: f64 = 0.18;
 pub const LIMIT_BAD: f64 = 0.22;
-pub const UP_TOLERANCE: f64 = 0.05;
-pub const DIST_FACTOR: f64 = 0.2;
-const LATE_OFFSET: f64 = 0.13;
+
+/// 黄键的时间范围：宽判严判一致，而且是闭区间（可以取到 100ms）。
+pub const LIMIT_DRAG: f64 = 0.1;
+
+/// 红键的时间范围 = 蓝键 Perfect 的 1.75 倍。
+const FLICK_TIME_RATIO: f64 = 1.75;
+
+/// 垂直判定半宽（world unit，1 world unit = 屏幕高度 / 10）。
+///
+/// 蓝键 / 长条 ±1.9，黄键 / 红键 ±2.1 —— 官方就是两套宽度，黄红键比蓝键宽一圈。
+const CLICK_RANGE: f64 = 1.9;
+const SLIDE_RANGE: f64 = 2.1;
+
+/// 长条在尾部之前多久结算（结算后可以提前松手），以及超过尾部多久才补判 Miss。
+const HOLD_TAIL_EARLY: f64 = 0.22;
+const HOLD_TAIL_LATE: f64 = 0.25;
+
+/// 黄键 / 红键都要等到判定线附近才真正结算。
+const SLIDE_SETTLE: f64 = 0.005;
+
+/// 「抬手保护」：允许手指连续离开长条的时间（初值就是保护时间，再超过就 Miss）。
+/// 按真实秒数而不是帧数算，避免高帧率下保护时间被压短。
+const HOLD_SAFE_TIME: f64 = 2. / 60.;
+
+/// 匹配时横向距离的权重：在时间差之外，按「离按键宽度越远扣得越多」给候选排序。
+const DIST_FACTOR: f64 = 0.2;
+/// 点击保护：红蓝键候选若只比已选中的蓝键 / 长条头早 / 晚这么多以内，不算抢判。
+const CLICK_PROTECTION_GAP: f64 = 0.01;
+/// 红键候选的时间差在这个范围内时，按手指到红键的距离决胜；更早的红键优先。
+const FLICK_SELECT_GAP: f64 = 0.01;
+/// 红键匹配时给 y 方向距离减小的权重（官方为 2.2）。
+const FLICK_METRIC_DIVISOR: f64 = 2.2;
+
+/// 划动触发的速度阈值系数：`u = 0.06 / 380 * dpi`（单位是「每 1/60 秒的 world unit 位移」）。
+const FLICK_TRIGGER_RATIO: f32 = 0.06;
+const FLICK_DPI_BASE: f32 = 380.;
+
+/// 扫键时至少要在判定线横向上真的移动这么多（判定空间 x 单位，屏幕宽 = 2），
+/// 避免静止手指的轻微抖动被当成扫过按键。
+const SWEEP_MIN_DX: f64 = 0.008;
+/// 触点离开按下位置的距离达到 FLICK 触发阈值的这个倍数后，才把移动当作滑动；
+/// 点击时的微小位移不触发扫键。
+const SWEEP_SLIDE_DISTANCE: f32 = 1.;
+
+/// 一帧生效的判定时间窗（秒）。
+///
+/// 每个数组按「早外侧 → 晚外侧」排列，单位秒，提前为负、延后为正：
+/// TAP / HOLD 是 `[BAD-, GOOD-, PERFECT-, PERFECT+, GOOD+, BAD+]`，
+/// FLICK / DRAG 是 `[PERFECT-, PERFECT+]`。超出边界不匹配，随后按漏键补 Miss。
+///
+/// 宽判直接取常量；严判（课题模式）是 `0.04 / 0.09 / 0.14` 再加上「最近最多 10 帧平均帧时间
+/// 的一半」，帧率越高补偿越小。红键 Perfect 是蓝键 Perfect 的 1.75 倍，黄键固定在 0.1。
+#[derive(Clone, Copy, Debug)]
+pub struct JudgeWindows {
+    pub tap: [f64; 6],
+    pub hold: [f64; 6],
+    pub flick: [f64; 2],
+    pub drag: [f64; 2],
+}
+
+impl JudgeWindows {
+    pub const WIDE: Self = Self {
+        tap: [-LIMIT_BAD, -LIMIT_GOOD, -LIMIT_PERFECT, LIMIT_PERFECT, LIMIT_GOOD, LIMIT_BAD],
+        hold: [-LIMIT_BAD, -LIMIT_GOOD, -LIMIT_PERFECT, LIMIT_PERFECT, LIMIT_GOOD, LIMIT_BAD],
+        flick: [-LIMIT_PERFECT * FLICK_TIME_RATIO, LIMIT_PERFECT * FLICK_TIME_RATIO],
+        drag: [-LIMIT_DRAG, LIMIT_DRAG],
+    };
+
+    /// 严判（课题模式）：`frame_time` 是最近若干帧的平均帧时间（秒）。
+    pub fn strict(frame_time: f64) -> Self {
+        // 帧时间补偿最多补到宽判内圈，避免低帧率把严判反而放大成超过宽判。
+        let pad = (frame_time.max(0.) * 0.5).min(0.04);
+        let perfect = (0.04 + pad).min(LIMIT_PERFECT);
+        let good = (0.09 + pad).min(LIMIT_GOOD);
+        let bad = (0.14 + pad).min(LIMIT_BAD);
+        let flick = (perfect * FLICK_TIME_RATIO).min(LIMIT_BAD);
+        let tap = [-bad, -good, -perfect, perfect, good, bad];
+        Self {
+            tap,
+            hold: tap,
+            flick: [-flick, flick],
+            drag: [-0.1, 0.1],
+        }
+    }
+
+    /// 自定义边界（毫秒）转换成秒；非法值先修正。
+    pub fn from_custom(windows: &CustomJudgeWindows) -> Self {
+        let windows = windows.sanitized();
+        Self {
+            tap: windows.tap.map(|v| v as f64 / 1000.),
+            hold: windows.hold.map(|v| v as f64 / 1000.),
+            flick: windows.flick.map(|v| v as f64 / 1000.),
+            drag: windows.drag.map(|v| v as f64 / 1000.),
+        }
+    }
+
+    #[inline]
+    pub fn match_early(&self) -> f64 {
+        self.tap[0]
+            .min(self.hold[0])
+            .min(self.flick[0])
+            .min(self.drag[0])
+    }
+
+    #[inline]
+    pub fn match_late(&self) -> f64 {
+        self.tap[5]
+            .max(self.hold[5])
+            .max(self.flick[1])
+            .max(self.drag[1])
+    }
+}
+
+/// 按当前配置取生效的判定窗口（用于不持有 `Judge` 的渲染代码）。
+pub fn windows_for(config: &Config) -> JudgeWindows {
+    if config.custom_judge() {
+        if let Some(custom) = config.judge_custom_windows.as_ref() {
+            return JudgeWindows::from_custom(custom);
+        }
+    }
+    if config.strict_judge() {
+        JudgeWindows::strict(0.)
+    } else {
+        JudgeWindows::WIDE
+    }
+}
+
+/// TAP / HOLD：`off = (touch_time - note.time) / speed`，提前为负、延后为正。
+fn grade6(boundaries: &[f64; 6], off: f64) -> Option<Judgement> {
+    if off < boundaries[0] || off > boundaries[5] {
+        return None;
+    }
+    if off < boundaries[1] {
+        Some(Judgement::Bad)
+    } else if off < boundaries[2] {
+        Some(Judgement::Good)
+    } else if off <= boundaries[3] {
+        Some(Judgement::Perfect)
+    } else if off <= boundaries[4] {
+        Some(Judgement::Good)
+    } else {
+        Some(Judgement::Bad)
+    }
+}
+
+/// FLICK / DRAG：只有 Perfect 档，超出窗口不匹配。
+fn grade2(boundaries: &[f64; 2], off: f64) -> Option<Judgement> {
+    if off < boundaries[0] || off > boundaries[1] {
+        return None;
+    }
+    Some(Judgement::Perfect)
+}
 
 pub fn play_sfx(sfx: &mut Sfx, config: &Config) {
     if config.volume_sfx <= 1e-2 {
@@ -174,21 +323,35 @@ fn check_hitsound(map: &mut HashMap<String, u8, rustc_hash::FxBuildHasher>, sfx:
     }
 }
 
+/// 划动手势的识别（官方的「划动触发」）。
+///
+/// 位置一律用 world unit（`1 = 屏幕高度 / 10`），位移按「每 1/60 秒」折算，所以 60 帧与
+/// 120 帧下的手感差异只来自帧内位移本身，而不是帧率。
+///
+/// 两帧位移 `d0`（上一帧）与 `d1`（这一帧）：先算 `d1` 在 `d0` 方向上的投影速度（`|d0|` 太小时
+/// 按 0 算，这就是「红键 Phira 化」的入口）；投影速度够大说明还在同一次划动里，不动标记；
+/// 投影速度变小（或本来就没在划）时才拿 `|d1|` 判断这一帧算不算一次新的划动。
 pub struct FlickTracker {
+    /// `u = 0.06 / 380 * dpi`
     threshold: f32,
+    /// 按下时的位置（world unit），用来判断触点是否已经离开点击范围。
+    start_point: Point,
+    /// 离开按下位置足够远之后才允许扫键。
+    sliding: bool,
     last_point: Point,
     last_delta: Option<Vector>,
     last_time: f32,
+    /// 官方的 `isNewFlick`：被红键匹配取走后置 false，所以一次划动最多判一个红键。
     flicked: bool,
     stopped: bool,
 }
 
 impl FlickTracker {
-    pub fn new(_dpi: u32, time: f32, point: Point) -> Self {
-        // TODO maybe a better approach?
-        let dpi = 275;
+    pub fn new(dpi: u32, time: f32, point: Point) -> Self {
         Self {
-            threshold: FLICK_SPEED_THRESHOLD * dpi as f32 / 386.,
+            threshold: FLICK_TRIGGER_RATIO * dpi as f32 / FLICK_DPI_BASE,
+            start_point: point,
+            sliding: false,
             last_point: point,
             last_delta: None,
             last_time: time,
@@ -198,40 +361,68 @@ impl FlickTracker {
     }
 
     pub fn push(&mut self, time: f32, position: Point) {
-        let delta = position - self.last_point;
+        let d1 = position - self.last_point;
         self.last_point = position;
-        if let Some(last_delta) = &self.last_delta {
-            let dt = time - self.last_time;
-            let speed = delta.dot(last_delta) / dt;
-            if speed < self.threshold {
+        if !self.sliding && (position - self.start_point).magnitude() >= self.threshold * SWEEP_SLIDE_DISTANCE {
+            self.sliding = true;
+        }
+        let dt = time - self.last_time;
+        self.last_time = time;
+        if !(dt > 0.) {
+            self.last_delta = Some(d1);
+            return;
+        }
+        let scale = 60. * dt;
+        let mut v_rel = 0.;
+        if let Some(d0) = self.last_delta {
+            let len = d0.magnitude();
+            if len > 0.1 {
+                v_rel = d0.dot(&d1) / len / scale;
+            }
+        }
+        if v_rel < self.threshold || self.stopped {
+            if d1.magnitude() / scale >= self.threshold * 5. {
+                self.flicked = true;
+                self.stopped = false;
+            } else {
+                self.flicked = false;
                 self.stopped = true;
             }
-            if self.stopped && !self.flicked {
-                self.flicked = delta.magnitude() / dt >= self.threshold * 2.;
-            }
-            // if speed < self.threshold || self.stopped {
-            // self.stopped = delta.magnitude() / dt < self.threshold * 5.;
-            // self.flicked = self.threshold <= speed;
-            // if self.flicked {
-            // warn!("new flick!");
-            // }
-            // }
         }
-        self.last_delta = Some(delta.normalize());
-        self.last_time = time;
+        self.last_delta = Some(d1);
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum JudgeStatus {
     NotJudged,
+    /// 黄键 / 红键已经匹配到、正等判定线（也可能是一个被提前点到的长条在等 Good）。
     PreJudge,
     Judged,
-    Hold(bool, f64, f64, bool, f64), // perfect, at, diff, pre-judge, up-time
+    /// 正在按住的长条：头部判定是否 Perfect、头部判定时刻、头部时间差、剩余抬手保护秒数、
+    /// 分数是否已经结算（见 [`JudgeStatus::is_scored`]）。
+    Hold(bool, f64, f64, f64, bool),
+}
+
+impl JudgeStatus {
+    /// 分数是否已经结算完：`Judged`，或「已经结算、但还按着到真实尾部」的长条
+    /// （`Hold(.., true)`）。
+    ///
+    /// 长条在尾部前 `HOLD_TAIL_EARLY` 秒就结算，而 `Judged` 同时是 **miss 的渲染状态**
+    /// （`note.rs` 里 `Judged` 的按键按 0.5 透明画）和溺水 / 岩浆的「已判定」判据，所以
+    /// 结算之后不能马上改成 `Judged`，要一直保持 `Hold` 到真实尾部。判断「分数已经拿过」
+    /// 的地方走这里，而不是只认 `Judged`。
+    pub fn is_scored(&self) -> bool {
+        match self {
+            JudgeStatus::Judged => true,
+            JudgeStatus::Hold(_, _, _, _, scored) => *scored,
+            _ => false,
+        }
+    }
 }
 
 #[repr(u8)]
-#[derive(Debug, Copy, Clone, Serialize)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
 pub enum Judgement {
     Perfect,
     Good,
@@ -365,9 +556,29 @@ pub struct Judge {
     // LinkedList::drain_filter is unstable...
     pub notes: Vec<(Vec<u32>, usize)>,
     pub trackers: FxHashMap<u64, FlickTracker>,
+    /// 上一帧各触点在变换后的窗口坐标，用于判断这一帧是不是真的在扫键。
+    touch_positions: FxHashMap<u64, Vec2>,
     pub last_time: f64,
     /// 「噪域吞触摸」：当前被噪域挡住的触点 id（按下时落在噪域里 → 挡到松手）。
     blocked_finger_ids: FxHashSet<u64>,
+
+    /// 全谱按真实时间排序的 `(判定线, 按键)`。
+    ///
+    /// 点击匹配与红键匹配都是「先在这条序列上截一段区间，再在里面挑一个」，所以需要一份跨判定线
+    /// 的全局顺序（官方的 `chartNoteSortByTime`）。判定线内部另有 `notes` 的游标顺序。
+    order: Vec<(u32, u32)>,
+
+    /// 这一帧生效的判定时间窗（严判会按帧时间补偿，见 [`JudgeWindows`]）。
+    windows: JudgeWindows,
+    /// 最近最多 10 帧的帧时间（秒）。
+    frame_times: [f64; 10],
+    frame_count: u32,
+    last_uptime: f64,
+    /// 已经被「点击匹配」标过的按键 —— 官方的 `note.isJudged`。
+    ///
+    /// 黄键被点击匹配一次之后再也不会被匹配到，所以「黄键保护」只触发一次；红键永远不进这个
+    /// 集合，所以「红键保护」可以反复触发。
+    click_matched: FxHashSet<(u32, u32)>,
 
     key_down_count: u32,
 
@@ -377,14 +588,6 @@ pub struct Judge {
     /// `res.info.berry_hold`。
     berry_hold: bool,
 
-    /// 「落点模拟」（`config.touch_sim`）：AUTOPLAY 的替代驱动 —— 每帧为到点的按键合成一根
-    /// 「自动点击的手指」，判定走真实游玩那条链路。
-    sim_fingers: Vec<SimFinger>,
-    /// 已经替它按过的按键 `(判定线 id, 按键 id)`，防止同一颗按键被按第二下。
-    sim_pressed: FxHashSet<(u32, u32)>,
-    /// 合成手指的 id 序号（加在 `SIM_FINGER_ID_BASE` 上，跟真实触点 id 分开）。
-    sim_finger_seq: u64,
-
     /// 「分数策略」（`crate::score`）点名的按键：`(判定线, 按键) -> 目标判定`。
     ///
     /// 只在 AUTOPLAY 下生效：点名的按键按 Good / Miss 演（Good 提前点、Miss 不点，Bad 也当
@@ -393,30 +596,6 @@ pub struct Judge {
 
     pub(crate) inner: JudgeInner,
     pub judgements: RefCell<Vec<(f64, u32, u32, Result<Judgement, bool>)>>,
-}
-
-/// 合成触点的 id 基址：跟真实触点的 id 拉开，免得撞号。
-const SIM_FINGER_ID_BASE: u64 = 0x5349_4d00_0000_0000;
-
-/// 一颗「落点模拟」合成出来的手指。
-///
-/// 按下那一刻把落点钉在按键中心，之后就定在屏幕上不动 —— 判定完全走真实游玩那条链路，
-/// 所以判定线把按键带走时它就跟不上，而别的按键被带到这根手指底下时也能被它接住。
-struct SimFinger {
-    /// 合成触点的 id（走 `Touch::id` 那条路）。
-    id: u64,
-    /// 钉住的落点，判定空间（`Touch::position` 的约定：y 轴与谱面相反）。
-    pos: Vec2,
-    /// 渲染用的谱面坐标 `(x, y)` 与判定半宽 —— 也就是判定线走多远会断连的那个范围。
-    chart: (f32, f32, f32),
-    /// 它代按的按键，用来判断是否已经判成 Miss（落点转红）。
-    anchor: (u32, u32),
-    /// 什么时候抬手指（谱面时刻）。
-    release: f64,
-    /// 这一帧的触点相位。
-    phase: TouchPhase,
-    /// 已经发过 `Ended`，下一帧摘掉。
-    retired: bool,
 }
 
 static SUBSCRIBER_ID: Lazy<usize> = Lazy::new(register_input_subscriber);
@@ -444,6 +623,439 @@ fn count_notes_by_kind(chart: &Chart, berry_hold: bool) -> [u32; 4] {
     counts
 }
 
+/// 待提交的判定：`(判定, 判定线, 按键, 头部时刻)`。
+type PendingJudgement = (Judgement, usize, u32, Option<f64>);
+
+/// 点击匹配（官方的 `CheckNote`）命中的目标。
+enum ClickTarget {
+    /// 这个按键被这次点击判到。
+    Note(usize, u32),
+    /// 点击被黄键 / 红键吃掉了：不再判到任何蓝键上。
+    Slide,
+}
+
+/// 一次判定用的垂直判定半宽（判定空间 x 单位，屏幕宽 = 2）。
+#[derive(Clone, Copy)]
+struct Ranges {
+    click: f64,
+    slide: f64,
+    /// 全屏判定：横向位置不参与判定。匹配距离也要按 0 算，否则 TouchMatcher 的
+    /// `dx` 代价仍会把远处的点击挡在 ceiling 之外。
+    fullscreen: bool,
+}
+
+impl Ranges {
+    fn new(res: &Resource) -> Self {
+        let (click, slide) = if res.config.full_scrrn_judge() {
+            // 全屏判定：横向位置完全不参与判定
+            (f64::INFINITY, f64::INFINITY)
+        } else {
+            // 1 world unit = 屏幕高度 / 10，而判定空间里屏幕宽是 2，所以 1 个 x 单位
+            // = 5 * 宽高比 个 world unit。官方按 world unit 给范围，非 16:9 也能对上。
+            let world = 5. * res.aspect_ratio as f64;
+            (CLICK_RANGE / world, SLIDE_RANGE / world)
+        };
+        Self {
+            click,
+            slide,
+            fullscreen: res.config.full_scrrn_judge(),
+        }
+    }
+
+    /// 这个按键的垂直判定半宽：黄红键固定 ±2.1，蓝键 / 长条按 `judge_scale` 缩放
+    /// （RPE 的 `judgeScale`，改了判定线宽度时要跟着变）。
+    ///
+    /// `stretch` 是谱面给这颗按键写的横向拉伸倍率（[`Note::judge_stretch`]，PEC 的 `&`）。
+    /// 蓝键 / 长条只放大「条身」那一段（`NOTE_WIDTH_RATIO_BASE * judge_scale`），两侧的固定
+    /// 余量（`self.click - NOTE_WIDTH_RATIO_BASE`）不跟着变；黄红键的范围本来就是按按键宽度
+    /// 算的，整段跟着拉伸。
+    fn half(&self, kind: &NoteKind, judge_scale: f64, stretch: f64) -> f64 {
+        match kind {
+            NoteKind::Click | NoteKind::Hold { .. } => {
+                (self.click - NOTE_WIDTH_RATIO_BASE) + NOTE_WIDTH_RATIO_BASE * judge_scale * stretch
+            }
+            NoteKind::Drag | NoteKind::Flick => self.slide * stretch,
+        }
+    }
+}
+
+/// 长条头部被打中：置 `Hold` 状态、放打击音，并把「头部命中」记进持续粒子用的记录。
+#[allow(clippy::too_many_arguments)]
+fn begin_hold(
+    res: &mut Resource,
+    note: &mut Note,
+    records: &RefCell<Vec<(f64, u32, u32, Result<Judgement, bool>)>>,
+    line_id: usize,
+    id: u32,
+    perfect: bool,
+    sfx: bool,
+    t: f64,
+    judgements: &mut Vec<PendingJudgement>,
+) {
+    if res.info.berry_hold {
+        // Berry 的长条按下去不放打击音；头单独算一个按键，尾在结算时再算一个。
+        let judge = if perfect {
+            Judgement::Perfect
+        } else {
+            Judgement::Good
+        };
+        judgements.push((judge, line_id, id, Some(t)));
+    } else if sfx {
+        play_sfx(&mut res.sfx_click, &res.config);
+    }
+    records.borrow_mut().push((t, line_id as _, id, Err(perfect)));
+    let diff = (t - note.time) / res.config.speed as f64;
+    note.judge = JudgeStatus::Hold(perfect, t, diff, HOLD_SAFE_TIME, false);
+}
+
+/// 把一次已经匹配到按键的点击 / 扫键结算成判定状态。
+#[allow(clippy::too_many_arguments)]
+fn apply_click_match(
+    res: &mut Resource,
+    note: &mut Note,
+    records: &RefCell<Vec<(f64, u32, u32, Result<Judgement, bool>)>>,
+    line_id: usize,
+    id: u32,
+    touch_time: f64,
+    spd: f64,
+    w: JudgeWindows,
+    judgements: &mut Vec<PendingJudgement>,
+) {
+    let off = (touch_time - note.time) / spd;
+    match note.kind.clone() {
+        NoteKind::Click => {
+            let Some(judge) = grade6(&w.tap, off) else {
+                return;
+            };
+            note.judge = JudgeStatus::Judged;
+            judgements.push((judge, line_id, id, Some(touch_time)));
+            #[cfg(feature = "play")]
+            if res.config.health_mode.is_some() {
+                res.health.on_judge(judge);
+            }
+        }
+        NoteKind::Hold { .. } => match grade6(&w.hold, off) {
+            Some(Judgement::Perfect) | Some(Judgement::Good) => {
+                let perfect = grade6(&w.hold, off) == Some(Judgement::Perfect);
+                begin_hold(res, note, records, line_id, id, perfect, true, touch_time, judgements);
+            }
+            // 「糊长条」：早 Bad 区间里点到长条只是先标记上，等 |Δt| 进 good 再结算头部；
+            // 点得太晚的留到尾部之后补 Miss。
+            Some(Judgement::Bad) => note.judge = JudgeStatus::PreJudge,
+            Some(Judgement::Miss) | None => {}
+        },
+        NoteKind::Drag | NoteKind::Flick => {}
+    }
+}
+
+/// 补判一个「没打到」的按键：记 Miss；`berry_hold` 的长条头尾各算一个。
+fn finish_miss(res: &mut Resource, note: &mut Note, line_id: usize, id: u32, judgements: &mut Vec<PendingJudgement>) {
+    let what = Judgement::Miss;
+    note.judge = JudgeStatus::Judged;
+    judgements.push((what, line_id, id, None));
+    if res.info.berry_hold && matches!(note.kind, NoteKind::Hold { .. }) {
+        judgements.push((what, line_id, id, None));
+    }
+    #[cfg(feature = "play")]
+    if res.config.health_mode.is_some() {
+        res.health.on_judge(what);
+    }
+}
+
+/// 一次匹配里留下的候选。`key` 是「时间差 + 横向距离惩罚」，
+/// `offset` 是带符号的触点到按键时间差（正 = 点晚了）。
+#[derive(Clone, Copy)]
+struct MatchCandidate {
+    target: (usize, u32),
+    key: f64,
+    offset: f64,
+    head: bool,
+}
+
+/// 点击匹配的候选选择器（参考 Phira-Pro 的 TouchMatcher）：
+/// 蓝键 / 长条按距离加权选最合适的；红蓝键只作为受保护候选，
+/// 只有比蓝键 / 长条头早 10ms 以上时才允许截走这次点击。
+struct TouchMatcher {
+    ceiling: f64,
+    closest: Option<MatchCandidate>,
+    protection: Vec<MatchCandidate>,
+}
+
+impl TouchMatcher {
+    fn new(bad: f64) -> Self {
+        Self {
+            ceiling: bad,
+            closest: None,
+            protection: Vec::new(),
+        }
+    }
+
+    fn consider(&mut self, target: (usize, u32), kind: &NoteKind, status: &JudgeStatus, offset: f64, dt: f64, dx: f64) {
+        let protected = matches!(kind, NoteKind::Drag | NoteKind::Flick);
+        if protected && !matches!(status, JudgeStatus::NotJudged | JudgeStatus::PreJudge) {
+            return;
+        }
+        let candidate = MatchCandidate {
+            target,
+            key: dt + (dx / NOTE_WIDTH_RATIO_BASE - 1.).max(0.) * DIST_FACTOR,
+            offset,
+            head: matches!(kind, NoteKind::Click | NoteKind::Hold { .. }),
+        };
+        if protected {
+            self.protection.push(candidate);
+        } else if candidate.key < self.closest.map_or(self.ceiling, |it| it.key) {
+            self.closest = Some(candidate);
+        }
+    }
+
+    fn finish(mut self) -> Option<MatchCandidate> {
+        // 同一根手指附近有多个受保护候选时，按时间顺序挑最后触发的那个；
+        // 相隔不到 10ms 的候选仍按 |offset| 比较。
+        self.protection.sort_by(|a, b| b.offset.total_cmp(&a.offset).then(a.target.cmp(&b.target)));
+        let mut protection: Option<MatchCandidate> = None;
+        for candidate in self.protection {
+            let better = match protection {
+                None => true,
+                Some(best) => -candidate.offset + 1e-12 < best.offset.abs() + CLICK_PROTECTION_GAP,
+            };
+            if better {
+                protection = Some(candidate);
+            }
+        }
+        if let Some(protection) = protection {
+            let intercepts = match self.closest {
+                None => true,
+                Some(head) => {
+                    head.head
+                        && head.offset < 0.
+                        && head.offset.abs() - protection.offset.abs() + 1e-12 >= CLICK_PROTECTION_GAP
+                }
+            };
+            if intercepts {
+                return Some(protection);
+            }
+        }
+        self.closest
+    }
+}
+
+/// 点击匹配（官方的 `CheckNote`）。
+///
+/// 在全局时间序上截出最外侧判定边界内的按键，再按各键型的判定窗口取匹配；
+/// 超出判定边界不匹配，之后由评分阶段按漏键补 Miss。
+#[allow(clippy::too_many_arguments)]
+fn check_note(
+    order: &[(u32, u32)],
+    w: JudgeWindows,
+    click_matched: &mut FxHashSet<(u32, u32)>,
+    chart: &mut Chart,
+    pos: &[Vec<Option<Point>>],
+    prev_pos: &[Vec<Option<Point>>],
+    touch: usize,
+    t: f64,
+    spd: f64,
+    ranges: &Ranges,
+    sweep: bool,
+) -> Option<ClickTarget> {
+    let max_dt = -w.match_early();
+    let min_dt = -w.match_late();
+    let end = order.partition_point(|&(line, id)| {
+        ((chart.lines[line as usize].notes[id as usize].time - t) / spd) < max_dt
+    });
+    let start = order.partition_point(|&(line, id)| {
+        ((chart.lines[line as usize].notes[id as usize].time - t) / spd) < min_dt
+    });
+    if start >= end {
+        return None;
+    }
+    let mut matcher = TouchMatcher::new(w.tap[5]);
+    for index in start..end {
+        let (line_id, id) = order[index];
+        let line_id = line_id as usize;
+        let Some(p) = pos.get(line_id).and_then(|it| it.get(touch)).copied().flatten() else {
+            continue;
+        };
+        let prev = if sweep {
+            let Some(prev) = prev_pos.get(line_id).and_then(|it| it.get(touch)).copied().flatten() else {
+                continue;
+            };
+            Some(prev)
+        } else {
+            None
+        };
+        let (kind, status, judge_scale, stretch, note_time, note_x) = {
+            let note = &mut chart.lines[line_id].notes[id as usize];
+            note.object.translation.0.set_time(t);
+            let note_x = note.object.translation.0.now();
+            (
+                note.kind.clone(),
+                note.judge.clone(),
+                note.judge_scale,
+                note.judge_stretch(),
+                note.time,
+                note_x,
+            )
+        };
+        // 已经判完的不再参与（含已结算、但还按着到真实尾部的长条，免得重复计分）；
+        // 顺序键被点击匹配过之后，第二次点击直接跳过（黄键保护只触发一次）
+        if status.is_scored() {
+            continue;
+        }
+        if matches!(status, JudgeStatus::PreJudge) && matches!(kind, NoteKind::Click | NoteKind::Hold { .. }) {
+            continue;
+        }
+        if click_matched.contains(&(line_id as u32, id)) {
+            continue;
+        }
+        let half = ranges.half(&kind, judge_scale, stretch);
+        let dx = if let Some(prev) = prev {
+            // 扫键只对 TAP / HOLD 生效，手指必须真的横向划过按键中心线。
+            if matches!(kind, NoteKind::Drag | NoteKind::Flick) {
+                continue;
+            }
+            let span = (p.x - prev.x).abs() as f64;
+            if span < SWEEP_MIN_DX {
+                continue;
+            }
+            let (lo, hi) = if p.x < prev.x {
+                (p.x as f64, prev.x as f64)
+            } else {
+                (prev.x as f64, p.x as f64)
+            };
+            // 只擦到判定范围边缘不算，指尖轨迹必须跨过按键中心。
+            if (note_x as f64) < lo || (note_x as f64) > hi {
+                continue;
+            }
+            0.
+        } else {
+            let dx = (note_x - p.x).abs() as f64;
+            if dx >= half {
+                continue;
+            }
+            dx
+        };
+        let dx = if ranges.fullscreen { 0. } else { dx };
+        let dt = (note_time - t) / spd;
+        let off = -dt;
+        let grade = match kind {
+            NoteKind::Click => grade6(&w.tap, off),
+            NoteKind::Hold { .. } => grade6(&w.hold, off),
+            NoteKind::Drag => grade2(&w.drag, off),
+            NoteKind::Flick => grade2(&w.flick, off),
+        };
+        let grade = if sweep && !matches!(grade, Some(Judgement::Perfect)) {
+            // 扫键只在 Perfect 内命中，避免提前 / 延后顺手扫过的按键被算成 Good / Bad。
+            None
+        } else {
+            grade
+        };
+        if grade.is_none() {
+            continue;
+        }
+        // 点得越偏，能算 Bad 的时间范围越窄（垂直判定边缘刚好缩成 0）
+        if matches!(kind, NoteKind::Click | NoteKind::Hold { .. }) && off > 0. && dx > 0.9 {
+            let (perfect_late, bad_late) = match kind {
+                NoteKind::Click => (w.tap[3], w.tap[5]),
+                _ => (w.hold[3], w.hold[5]),
+            };
+            if off > bad_late - (dx - 0.9) * perfect_late * 0.5 {
+                continue;
+            }
+        }
+        matcher.consider((line_id, id), &kind, &status, off, dt.abs(), dx);
+    }
+    let (line_id, id) = matcher.finish()?.target;
+    match chart.lines[line_id].notes[id as usize].kind.clone() {
+        // 红键只会被「划动匹配」判到：点击被它吃掉但不标记，所以红键保护可以反复触发
+        NoteKind::Flick => Some(ClickTarget::Slide),
+        NoteKind::Drag => {
+            click_matched.insert((line_id as u32, id));
+            Some(ClickTarget::Slide)
+        }
+        _ => {
+            click_matched.insert((line_id as u32, id));
+            Some(ClickTarget::Note(line_id, id))
+        }
+    }
+}
+
+/// 划动匹配（官方的 `CheckFlick`）：按 FLICK 的 Perfect 边界判定，
+/// 垂直判定范围内命中 Perfect，超出窗口不匹配。
+#[allow(clippy::too_many_arguments)]
+fn check_flick(
+    order: &[(u32, u32)],
+    w: JudgeWindows,
+    chart: &mut Chart,
+    pos: &[Vec<Option<Point>>],
+    touch: usize,
+    t: f64,
+    spd: f64,
+    ranges: &Ranges,
+    late_acceptance: f64,
+) -> Option<(usize, u32, Judgement)> {
+    let max_dt = -w.flick[0];
+    let late = w.flick[1] + late_acceptance.max(0.);
+    let min_dt = -late;
+    let end = order.partition_point(|&(line, id)| {
+        ((chart.lines[line as usize].notes[id as usize].time - t) / spd) < max_dt
+    });
+    let start = order.partition_point(|&(line, id)| {
+        ((chart.lines[line as usize].notes[id as usize].time - t) / spd) < min_dt
+    });
+    if start >= end {
+        return None;
+    }
+    // (判定线, 按键, 按键时间差, 手指距离, 判定结果)
+    let mut best: Option<(usize, u32, f64, f64, Judgement)> = None;
+    for index in start..end {
+        let (line_id, id) = order[index];
+        let line_id = line_id as usize;
+        let (kind, status, judge_scale, stretch, note_time, note_x) = {
+            let note = &mut chart.lines[line_id].notes[id as usize];
+            note.object.translation.0.set_time(t);
+            let note_x = note.object.translation.0.now();
+            (
+                note.kind.clone(),
+                note.judge.clone(),
+                note.judge_scale,
+                note.judge_stretch(),
+                note.time,
+                note_x,
+            )
+        };
+        if !matches!(kind, NoteKind::Flick) || !matches!(status, JudgeStatus::NotJudged) {
+            continue;
+        }
+        let Some(p) = pos.get(line_id).and_then(|it| it.get(touch)).copied().flatten() else {
+            continue;
+        };
+        let dx = if ranges.fullscreen {
+            0.
+        } else {
+            (note_x - p.x).abs() as f64
+        };
+        if dx >= ranges.half(&kind, judge_scale, stretch) {
+            continue;
+        }
+        let dt = (note_time - t) / spd;
+        let Some(grade) = grade2(&[w.flick[0], late], -dt) else {
+            continue;
+        };
+        // 官方只对时间差 10ms 以内的红键比较手指距离；更早的红键优先。
+        let metric = dx + p.y.abs() as f64 / FLICK_METRIC_DIVISOR;
+        if let Some((_, _, best_dt, best_metric, _)) = best {
+            if dt - best_dt > FLICK_SELECT_GAP + 1e-12 {
+                continue;
+            }
+            if best_dt - dt <= FLICK_SELECT_GAP + 1e-12 && metric >= best_metric {
+                continue;
+            }
+        }
+        best = Some((line_id, id, dt, metric, grade));
+    }
+    best.map(|(line_id, id, _, _, grade)| (line_id, id, grade))
+}
+
 impl Judge {
     pub fn new(chart: &Chart, berry_hold: bool) -> Self {
         let notes = chart
@@ -455,18 +1067,40 @@ impl Judge {
                 (idx, 0)
             })
             .collect();
+        // 跨判定线的时间顺序：匹配时要在整条序列上二分出区间，所以排序键与 `notes` 里一致。
+        let mut order: Vec<(u32, u32)> = chart
+            .lines
+            .iter()
+            .enumerate()
+            .flat_map(|(line_id, line)| {
+                line.notes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, note)| !note.fake)
+                    .map(move |(id, _)| (line_id as u32, id as u32))
+            })
+            .collect();
+        order.sort_unstable_by(|a, b| {
+            let time = |(line, id): (u32, u32)| chart.lines[line as usize].notes[id as usize].time.not_nan();
+            time(*a).total_cmp(&time(*b))
+        });
         Self {
             notes,
             trackers: FxHashMap::with_capacity_and_hasher(16, Default::default()),
+            touch_positions: FxHashMap::default(),
             blocked_finger_ids: FxHashSet::default(),
             last_time: 0.,
+
+            order,
+            windows: JudgeWindows::WIDE,
+            frame_times: [0.; 10],
+            frame_count: 0,
+            last_uptime: 0.,
+            click_matched: FxHashSet::default(),
 
             key_down_count: 0,
             berry_hold,
 
-            sim_fingers: Vec::new(),
-            sim_pressed: FxHashSet::default(),
-            sim_finger_seq: 0,
             plan: chart.score_strategy.as_ref().map(|it| it.plan_map(chart)).unwrap_or_default(),
 
             inner: JudgeInner::new(count_notes(chart, berry_hold)),
@@ -477,9 +1111,11 @@ impl Judge {
     pub fn reset(&mut self) {
         self.notes.iter_mut().for_each(|it| it.1 = 0);
         self.trackers.clear();
+        self.touch_positions.clear();
         self.blocked_finger_ids.clear();
-        self.sim_fingers.clear();
-        self.sim_pressed.clear();
+        self.click_matched.clear();
+        self.frame_count = 0;
+        self.last_uptime = 0.;
         self.inner.reset();
         self.judgements.borrow_mut().clear();
     }
@@ -517,8 +1153,7 @@ impl Judge {
         }
         self.trackers.clear();
         self.blocked_finger_ids.clear();
-        self.sim_fingers.clear();
-        self.sim_pressed.clear();
+        self.click_matched.clear();
         self.key_down_count = 0;
         // 触摸事件的时间戳按「上一帧时刻 → 这一帧时刻」插值，回退后不跟上的话会插到未来去。
         self.last_time = time;
@@ -561,7 +1196,7 @@ impl Judge {
                             judged.push((line_id, id as u32, planned));
                             continue;
                         }
-                        note.judge = JudgeStatus::Hold(true, note.time, 0., true, f64::INFINITY);
+                        note.judge = JudgeStatus::Hold(true, note.time, 0., HOLD_SAFE_TIME, false);
                         // 长条的按下动作记成 `Err(..)`，不计入分数（与 AUTOPLAY 一致）
                         self.judgements.borrow_mut().push((t, line_id as _, id as u32, Err(true)));
                         // Berry 的长条按两个算：跳过后补判定时，头这一半也补一次。
@@ -680,54 +1315,43 @@ impl Judge {
         })
     }
 
-    /// 「屏幕进水」/「谱面进岩浆」：把血量归零的按键判成 MISS（AUTOPLAY 也一样 —— 所以放在
-    /// `autoplay()` 早退之前）。
-    fn update_water_death(&mut self, res: &mut Resource, chart: &mut Chart) {
-        let water = res.config.water_screen;
-        let lava = res.config.lava_fall;
-        if !water && !lava {
-            return;
-        }
-        let t = res.time;
-        for (line_id, line) in chart.lines.iter_mut().enumerate() {
-            for (index, note) in line.notes.iter_mut().enumerate() {
-                if note.water.pending_miss {
-                    note.water.pending_miss = false;
-                    note.judge = JudgeStatus::Judged;
-                    self.commit(t, Judgement::Miss, line_id as u32, index as u32, 0.25);
-                } else if note.lava.pending_miss {
-                    note.lava.pending_miss = false;
-                    note.judge = JudgeStatus::Judged;
-                    self.commit(t, Judgement::Miss, line_id as u32, index as u32, 0.25);
-                }
-            }
-        }
-    }
-
     pub fn update(&mut self, res: &mut Resource, chart: &mut Chart, bad_notes: &mut Vec<BadNote>, angle: f32) {
         res.played_hitsounds_count.clear();
-        // 「落点模拟」：落点每帧重填（`update` 末尾填），别让上一帧的留着。
-        res.sim_touch_points.clear();
-        self.update_water_death(res, chart);
-        if res.config.autoplay() {
-            if res.config.touch_sim {
-                // 「落点模拟」不走 AUTOPLAY 那套无条件 Perfect：合成触点下去走真实判定，
-                // 于是落点固定、长条照常被判定线带走、一个落点也可能接住别的按键。
-                self.sim_fingers_update(res, chart);
-            } else {
-                self.auto_play_update(res, chart);
-                return;
-            }
-        }
-        let x_diff_max: f64 = if res.config.full_scrrn_judge() {
-            2. / res.config.chart_ratio as f64
-        } else {
-            0.21 / (16. / 9.) * 2.
-        };
-        let spd = res.config.speed as f64;
-
         let uptime = get_uptime();
-
+        let frame_dt = if self.last_uptime > 0. {
+            (uptime - self.last_uptime).max(0.)
+        } else {
+            0.
+        };
+        // 严判（课题模式）的补偿量：最近最多 10 帧的平均帧时间的一半。
+        if self.last_uptime > 0. {
+            self.frame_times[(self.frame_count as usize) % self.frame_times.len()] = uptime - self.last_uptime;
+            self.frame_count = self.frame_count.saturating_add(1);
+        }
+        self.last_uptime = uptime;
+        self.windows = if res.config.custom_judge() {
+            res.config
+                .judge_custom_windows
+                .as_ref()
+                .map(|it| JudgeWindows::from_custom(it))
+                .unwrap_or(JudgeWindows::WIDE)
+        } else if res.config.strict_judge() {
+            let count = (self.frame_count as usize).clamp(1, self.frame_times.len());
+            let avg = self.frame_times[..count].iter().sum::<f64>() / count as f64;
+            JudgeWindows::strict(avg)
+        } else {
+            JudgeWindows::WIDE
+        };
+        if res.config.autoplay() {
+            self.auto_play_update(res, chart);
+            return;
+        }
+        let spd = res.config.speed as f64;
+        let w = self.windows;
+        // 红键在 late Perfect 边界过后还能再匹配一帧，算作一帧处理延迟。
+        let flick_late_acceptance = frame_dt.max(0.);
+        // 垂直判定范围：蓝键 / 长条 1.9 world unit，黄键 / 红键 2.1 world unit
+        let ranges = Ranges::new(res);
         let t = res.time;
         // TODO optimize
         let mut touches: HashMap<u64, Touch> = {
@@ -796,9 +1420,12 @@ impl Judge {
                 t += delta;
                 let t = t as f32;
                 let p = to_local(p);
+                // 划动速度按 world unit 算（1 world unit = 屏幕高度 / 10，判定空间里屏幕宽是 2，
+                // 而 chart 的 y 只到 ±1/aspect，所以两轴都乘 5 * 宽高比）
+                let pw = Point::new(p.x * res.aspect_ratio * 5., p.y * res.aspect_ratio * 5.);
                 match phase {
                     TouchPhase::Started => {
-                        self.trackers.insert(id, FlickTracker::new(res.dpi, t, p));
+                        self.trackers.insert(id, FlickTracker::new(res.dpi, t, pw));
                         touches
                             .entry(id)
                             .or_insert_with(|| Touch {
@@ -811,7 +1438,7 @@ impl Judge {
                     }
                     TouchPhase::Moved | TouchPhase::Stationary => {
                         if let Some(tracker) = self.trackers.get_mut(&id) {
-                            tracker.push(t, p);
+                            tracker.push(t, pw);
                         }
                     }
                     TouchPhase::Ended | TouchPhase::Cancelled => {
@@ -838,8 +1465,16 @@ impl Judge {
         // 官方一旦判定这根手指被噪域挡住，就一直挡到松手：中途滑出噪域也不会解除，
         // 光晕跟着手指走。所以挡住的触点是**持续**的，不能只看当前位置。
         chart.blocked_touches.clear();
-        if !chart.block_areas.is_empty() || !chart.next_block_areas.is_empty() {
+        // 口径统一走 `Chart::touch_noise`：渲染没画的噪域不挡；画出来的合成噪域（强制定位的
+        // 整屏噪域、反向强制定位与纯配置的按键矩形）照样挡；「保留原噪域」与噪域总开关决定
+        // 原谱方块还算不算噪域。
+        let noise = chart.touch_noise(res, t);
+        if noise.chart_areas || noise.fullscreen || !noise.rects.is_empty() {
             let aspect = res.aspect_ratio;
+            // 真实噪域的减算块在判定时按触摸内缩往外放宽（见 `block_touch_blocked`）；强制定位的
+            // 洞相当于「反过来的减算块」，这里同样放宽，免得洞边缘差一点点按不下去。`rects` 是
+            // 噪域本体时就是画出来的那块矩形，按原样判，不再内缩。
+            let inset = touch_inset_world(aspect);
             let areas = &chart.block_areas;
             let next = &chart.next_block_areas;
             let live: Vec<u64> = touches.iter().map(|touch| touch.id).collect();
@@ -850,16 +1485,32 @@ impl Judge {
                 // 触点 y 轴与 chart 相反（触摸是屏幕坐标，chart 的 y 向上）
                 let p = Vector::new(touch.position.x, -touch.position.y);
                 // 已经被挡住的触点不再重复测试（它可能已经滑出噪域），仍然算挡着
-                let inside = !self.blocked_finger_ids.contains(&touch.id)
-                    && block_touch_blocked(
-                        areas,
-                        next,
-                        p,
-                        t,
-                        aspect,
-                        chart.next_single_inversion,
-                        res.config.block_area_swap_activation,
-                    );
+                let inside = !self.blocked_finger_ids.contains(&touch.id) && {
+                    let in_chart_noise = noise.chart_areas
+                        && block_touch_blocked(
+                            areas,
+                            next,
+                            p,
+                            t,
+                            aspect,
+                            chart.next_single_inversion,
+                            res.config.block_area_swap_activation,
+                        );
+                    let in_rect = noise.rects.iter().any(|r| {
+                        if noise.fullscreen {
+                            p.x >= r[0] - inset && p.x <= r[2] + inset && p.y >= r[1] - inset && p.y <= r[3] + inset
+                        } else {
+                            p.x >= r[0] && p.x <= r[2] && p.y >= r[1] && p.y <= r[3]
+                        }
+                    });
+                    if noise.fullscreen {
+                        // 强制定位：洞内才是可以打击的地方，洞外全部吞掉
+                        !in_rect || in_chart_noise
+                    } else {
+                        // 反向强制定位 / 纯配置：矩形本身就是噪域
+                        in_rect || in_chart_noise
+                    }
+                };
                 if finger_blocked(&mut self.blocked_finger_ids, touch.id, touch.phase, inside) {
                     blocked.push((touch.id, p));
                     false
@@ -868,18 +1519,6 @@ impl Judge {
                 }
             });
             chart.blocked_touches = blocked;
-        }
-        // 「落点模拟」：把合成的手指塞进触点列表，后面完全按真实游玩判定。
-        // 放在噪域过滤之后 —— 模拟不跟噪域联动。
-        if res.config.touch_sim {
-            for finger in &self.sim_fingers {
-                touches.push(Touch {
-                    id: finger.id,
-                    phase: finger.phase,
-                    position: finger.pos,
-                    time: f64::NEG_INFINITY,
-                });
-            }
         }
         // pos[line][touch]
         let mut pos = Vec::<Vec<Option<Point>>>::with_capacity(chart.lines.len());
@@ -904,6 +1543,33 @@ impl Judge {
                     .collect(),
             );
         }
+        // 上一帧各触点在各判定线下的坐标（只在扫键模式构建）。
+        let prev_pos = if res.config.sweep_judge() {
+            let mut prev_pos = Vec::<Vec<Option<Point>>>::with_capacity(chart.lines.len());
+            for id in 0..chart.lines.len() {
+                let inv = chart.lines[id].now_transform(res, &chart.lines).try_inverse().unwrap();
+                prev_pos.push(
+                    touches
+                        .iter()
+                        .map(|touch| {
+                            let prev = *self.touch_positions.get(&touch.id)?;
+                            let p = inv.transform_point(&Point::new(prev.x, -prev.y));
+                            fn ok(f: f32) -> bool {
+                                matches!(f.classify(), FpCategory::Zero | FpCategory::Subnormal | FpCategory::Normal)
+                            }
+                            if ok(p.x) && ok(p.y) {
+                                Some(p)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect(),
+                );
+            }
+            prev_pos
+        } else {
+            Vec::new()
+        };
         let time_of = |touch: &Touch| {
             if touch.time.is_infinite() {
                 t
@@ -911,167 +1577,113 @@ impl Judge {
                 touch.time
             }
         };
-        let mut judgements = Vec::new();
-        // clicks & flicks
-        for (id, touch) in touches.iter().enumerate() {
+        let mut judgements: Vec<PendingJudgement> = Vec::new();
+        // ---- 触发 + 匹配（官方的 CheckNote / CheckFlick）----
+        // 同一帧里先把点击、划动都匹配完，再统一跑一遍评分；「帧内延迟」就出在这里：
+        // 点击要等这一帧的 update 才被处理，比实际按下最多晚一帧。
+        let mut new_flicks: Vec<usize> = Vec::new();
+        for (touch_index, touch) in touches.iter().enumerate() {
+            let touch_time = time_of(touch);
             let click = touch.phase == TouchPhase::Started;
-            // 「落点模拟」的合成手指没有真实滑动轨迹（`trackers` 只从系统触摸事件里建），
-            // 所以它按住期间的 Moved 直接当作一次滑动，让它按真实规则接住滑键。
-            let sim_finger = res.config.touch_sim && self.sim_fingers.iter().any(|it| it.id == touch.id);
-            let flick = matches!(touch.phase, TouchPhase::Moved | TouchPhase::Stationary)
-                && (self.trackers.get_mut(&touch.id).map_or(false, |it| it.flicked) || sim_finger);
-            if !(click || flick) {
-                continue;
-            }
-            let t = time_of(touch);
-            let mut closest = (None, x_diff_max, LIMIT_BAD, LIMIT_BAD + (x_diff_max / NOTE_WIDTH_RATIO_BASE - 1.).max(0.) * DIST_FACTOR, 0.);
-            for (line_id, ((line, pos), (idx, st))) in chart.lines.iter_mut().zip(pos.iter()).zip(self.notes.iter_mut()).enumerate() {
-                let Some(pos) = pos[id] else { continue; };
-                for id in &idx[*st..] {
-                    let note = &mut line.notes[*id as usize];
-                    if !matches!(note.judge, JudgeStatus::NotJudged | JudgeStatus::PreJudge) {
-                        continue;
-                    }
-                    if !click && matches!(note.kind, NoteKind::Click | NoteKind::Hold { .. }) {
-                        continue;
-                    }
-                    let dt = (note.time - t) / spd;
-                    if dt.abs() >= closest.3.abs() {
-                        break;
-                    }
-                    // let dt = if dt < 0. { (dt + EARLY_OFFSET).min(0.).abs() } else { dt };
-                    let x = &mut note.object.translation.0;
-                    x.set_time(t);
-                    let posx = pos.x;
-                    let dist = (x.now() - posx).abs() as f64;
-                    // 判定半宽：默认按按键宽度算；「落点宽度」填了就固定用那个值。
-                    let judge_half = res.config.touch_sim_half().unwrap_or((x_diff_max - NOTE_WIDTH_RATIO_BASE) + NOTE_WIDTH_RATIO_BASE * note.judge_scale);
-                    if dist > judge_half {
-                        continue;
-                    }
-                    if dt.abs() >
-                        if matches!(note.kind, NoteKind::Click) {
-                            LIMIT_BAD // LIMIT_BAD - LIMIT_PERFECT * (dist - 0.9).max(0.)
-                        } else {
-                            LIMIT_GOOD
-                        }
-                    {
-                        continue;
-                    }
-                    let dist_key = if res.config.full_scrrn_judge() {
-                        (dist / NOTE_WIDTH_RATIO_BASE - 1.).max(0.) * 0.01
-                    } else {
-                        (dist / NOTE_WIDTH_RATIO_BASE - 1.).max(0.) * DIST_FACTOR
-                    };
-                    let key = if matches!(note.kind, NoteKind::Flick | NoteKind::Drag) { // Low Priority
-                        dt.abs() + LIMIT_BAD
-                    } else if dt < -LIMIT_GOOD { // Prevent Late Bad
-                        dt.abs()
-                    } else if dt < 0.0 {
-                        (dt + LATE_OFFSET).min(0.0).abs() // Protect Late Good
-                    } else {
-                        dt.abs()
-                    };
-                    let key = key + dist_key;
-                    if key < closest.3 {
-                        closest = (Some((line_id, *id)), dist, dt, key, posx);
-                    }
-                }
-            }
-            if let (Some((line_id, id)), _, dt, _, posx) = closest {
-                let can_protect_note = |note: &mut Note| {
-                    let x = &mut note.object.translation.0;
-                    x.set_time(t);
-                    let judge_time = t - note.time;
-                    matches!(note.kind, NoteKind::Drag | NoteKind::Flick)
-                        && judge_time >= -LIMIT_GOOD
-                        && judge_time <= LIMIT_BAD
-                        && (x.now() - posx).abs() as f64 <= (x_diff_max - NOTE_WIDTH_RATIO_BASE) + NOTE_WIDTH_RATIO_BASE * note.judge_scale // note_dist <= x_diff_max
-                        && !note.protected
-                        && !note.fake
-                };
-                let lines = &mut chart.lines;
-                if matches!(lines[line_id].notes[id as usize].kind, NoteKind::Drag) {
-                    // debug!("reject by drag");
+            let (sliding, flicked) = self.trackers.get(&touch.id).map_or(
+                (false, false),
+                |it| (it.sliding, it.flicked),
+            );
+            let sweep = res.config.sweep_judge()
+                && !res.config.full_scrrn_judge()
+                && touch.phase == TouchPhase::Moved
+                && sliding;
+            let flick = matches!(touch.phase, TouchPhase::Moved | TouchPhase::Stationary) && flicked;
+            if flick {
+                new_flicks.push(touch_index);
+                // 开了扫键时，快速划动仍然要能把沿途的 TAP / HOLD 扫掉，不能因为同时识别成
+                // 红键划动就整帧跳过。
+                if !sweep {
                     continue;
                 }
-                if click {
-                    if dt > LIMIT_PERFECT {
-                        let mut any = false;
-                        lines.iter_mut()
-                            .flat_map(|line| line.notes.iter_mut())
-                            .for_each(|note| {
-                                if can_protect_note(note) {
-                                    note.protected = true;
-                                    any = true;
-                                }
-                            });
-                        if any {
-                            continue;
-                        }
-                    }
-                    // click & hold
-                    let note = &mut lines[line_id].notes[id as usize];
-                    let dt = dt.abs();
-                    // 「落点模拟」下把滑键当点击判：固定落点不会滑动，滑动手势永远凑不出来。
-                    if matches!(note.kind, NoteKind::Flick) && !res.config.touch_sim {
-                        // debug!("reject by flick");
-                        continue; // to next loop
-                    }
-                    if dt <= LIMIT_GOOD || matches!(note.kind, NoteKind::Hold { .. }) {
-                        match note.kind {
-                            NoteKind::Click | NoteKind::Flick => {
-                                note.judge = JudgeStatus::Judged;
-                                // 「谱面进岩浆」：判中的按键在谱面上方留一块岩浆
-                                note.lava.hit = true;
-                                judgements.push((if dt <= LIMIT_PERFECT { Judgement::Perfect } else { Judgement::Good }, line_id, id, Some(t)));
-                                #[cfg(feature = "play")]
-                                if res.config.health_mode.is_some() {
-                                    res.health.on_judge(Judgement::Perfect);
-                                }
-                            }
-                            NoteKind::Hold { .. } => {
-                                if res.info.berry_hold {
-                                    // Berry 的长条按下去不放打击音；头单独算一个按键，尾在结束时再算一个。
-                                    let judge = if dt <= LIMIT_PERFECT {
-                                        Judgement::Perfect
-                                    } else {
-                                        Judgement::Good
-                                    };
-                                    judgements.push((judge, line_id, id, Some(t)));
-                                } else {
-                                    play_sfx(&mut res.sfx_click, &res.config);
-                                }
-                                self.judgements.borrow_mut().push((t, line_id as _, id, Err(dt <= LIMIT_PERFECT)));
-                                note.judge = JudgeStatus::Hold(dt <= LIMIT_PERFECT, t, t, false, f64::INFINITY);
-                                // 「谱面进岩浆」：判中的按键在谱面上方留一块岩浆
-                                note.lava.hit = true;
-                            }
-                            _ => unreachable!(),
-                        };
-                    } else {
-                        // prevent extra judgements
-                        if matches!(note.judge, JudgeStatus::NotJudged) {
-                            // keep the note after bad judgement
-                            note.judge = JudgeStatus::PreJudge;
-                            judgements.push((Judgement::Bad, line_id, id, None));
-                            #[cfg(feature = "play")]
-                            if res.config.health_mode.is_some() {
-                                res.health.on_judge(Judgement::Bad);
-                            }
-                        }
-                    }
-                } else {
-                    // flick
-                    lines[line_id].notes[id as usize].judge = JudgeStatus::PreJudge;
-                    if let Some(tracker) = self.trackers.get_mut(&touch.id) {
-                        tracker.flicked = false;
-                    }
+            }
+            if !click && !sweep {
+                continue;
+            }
+            if sweep {
+                // 扫键：一次移动事件内，轨迹跨过的 TAP / HOLD 逐个判定，直到没有可命中的键。
+                loop {
+                    let Some(target) = check_note(
+                        &self.order,
+                        w,
+                        &mut self.click_matched,
+                        chart,
+                        &pos,
+                        &prev_pos,
+                        touch_index,
+                        touch_time,
+                        spd,
+                        &ranges,
+                        true,
+                    ) else {
+                        break;
+                    };
+                    let (line_id, id) = match target {
+                        ClickTarget::Slide => break,
+                        ClickTarget::Note(line_id, id) => (line_id, id),
+                    };
+                    let note = &mut chart.lines[line_id].notes[id as usize];
+                    apply_click_match(res, note, &self.judgements, line_id, id, touch_time, spd, w, &mut judgements);
                 }
+                continue;
+            }
+            let Some(target) = check_note(
+                &self.order,
+                w,
+                &mut self.click_matched,
+                chart,
+                &pos,
+                &prev_pos,
+                touch_index,
+                touch_time,
+                spd,
+                &ranges,
+                false,
+            ) else {
+                continue;
+            };
+            let (line_id, id) = match target {
+                // 被黄键 / 红键吃掉的点击：不再判到任何蓝键上（黄键保护、红键保护）
+                ClickTarget::Slide => continue,
+                ClickTarget::Note(line_id, id) => (line_id, id),
+            };
+            let note = &mut chart.lines[line_id].notes[id as usize];
+            apply_click_match(res, note, &self.judgements, line_id, id, touch_time, spd, w, &mut judgements);
+        }
+        for touch_index in new_flicks {
+            let touch = &touches[touch_index];
+            let touch_time = time_of(touch);
+            let Some((line_id, id, grade)) = check_flick(
+                &self.order,
+                w,
+                chart,
+                &pos,
+                touch_index,
+                touch_time,
+                spd,
+                &ranges,
+                flick_late_acceptance,
+            ) else {
+                continue;
+            };
+            if grade == Judgement::Perfect {
+                chart.lines[line_id].notes[id as usize].judge = JudgeStatus::PreJudge;
+            } else {
+                let note = &mut chart.lines[line_id].notes[id as usize];
+                finish_miss(res, note, line_id, id, &mut judgements);
+            }
+            // 一次划动最多判一个红键：匹配到就把这次划动的新划动标记清掉
+            if let Some(tracker) = self.trackers.get_mut(&touch.id) {
+                tracker.flicked = false;
             }
         }
         for _ in 0..keys_down {
-            // find the earliest not judged click / hold note
+            // 键盘 / 手柄没有坐标，只把「最早的那个还没判的蓝键 / 长条」当成点中
             if let Some((line_id, id)) = chart
                 .lines
                 .iter()
@@ -1083,194 +1695,210 @@ impl Judge {
                         .cloned()
                         .find(|id| {
                             let note = &line.notes[*id as usize];
-                            matches!(note.judge, JudgeStatus::NotJudged) && matches!(note.kind, NoteKind::Click | NoteKind::Hold { .. })
+                            matches!(note.judge, JudgeStatus::NotJudged)
+                                && matches!(note.kind, NoteKind::Click | NoteKind::Hold { .. })
                         })
                         .map(|id| (line_id, id))
                 })
                 .min_by_key(|(line_id, id)| chart.lines[*line_id].notes[*id as usize].time.not_nan())
             {
                 let note = &mut chart.lines[line_id].notes[id as usize];
-                let dt = (t - note.time).abs() / spd;
-                if dt <= if matches!(note.kind, NoteKind::Click) { LIMIT_BAD } else { LIMIT_GOOD } {
-                    match note.kind {
-                        NoteKind::Click => {
+                let off = (t - note.time) / spd;
+                match note.kind.clone() {
+                    NoteKind::Click => {
+                        if let Some(judge) = grade6(&w.tap, off) {
                             note.judge = JudgeStatus::Judged;
-                            // 「谱面进岩浆」：判中的按键在谱面上方留一块岩浆
-                            note.lava.hit = true;
-                            let judge = if dt <= LIMIT_PERFECT {
-                                    Judgement::Perfect
-                                } else if dt <= LIMIT_GOOD {
-                                    Judgement::Good
-                                } else {
-                                    Judgement::Bad
-                                };
-                            judgements.push((judge, line_id, id, None));
+                            judgements.push((judge, line_id, id, Some(t)));
                             #[cfg(feature = "play")]
                             if res.config.health_mode.is_some() {
                                 res.health.on_judge(judge);
                             }
                         }
-                        NoteKind::Hold { .. } => {
-                            if res.info.berry_hold {
-                                // Berry 的长条按下去不放打击音；头单独算一个按键，现在就判掉。
-                                let judge = if dt <= LIMIT_PERFECT {
-                                    Judgement::Perfect
-                                } else {
-                                    Judgement::Good
-                                };
-                                judgements.push((judge, line_id, id, None));
-                            } else if note.danger_death().1 <= 0. {
-                                note.hitsound.play(res);
-                            } else {
-                                eprintln!(
-                                    "[water] 已溺水死亡 / 已被烧死的按键不再播放打击音效 note_t={:.3}",
-                                    note.time
-                                );
+                    }
+                    NoteKind::Hold { .. } => {
+                        match grade6(&w.hold, off) {
+                            Some(Judgement::Perfect) | Some(Judgement::Good) => {
+                                let perfect = grade6(&w.hold, off) == Some(Judgement::Perfect);
+                                begin_hold(res, note, &self.judgements, line_id, id, perfect, true, t, &mut judgements);
                             }
-                            self.judgements.borrow_mut().push((t, line_id as _, id, Err(dt <= LIMIT_PERFECT)));
-                            note.judge = JudgeStatus::Hold(dt <= LIMIT_PERFECT, t, (t - note.time) / spd, false, f64::INFINITY);
-                            // 「谱面进岩浆」：判中的按键在谱面上方留一块岩浆
-                            note.lava.hit = true;
+                            Some(Judgement::Bad) => {
+                                // 只落在 Bad 里：先标记上，等 |Δt| 进 good 再结算头部
+                                note.judge = JudgeStatus::PreJudge;
+                            }
+                            Some(Judgement::Miss) | None => {}
                         }
-                        _ => unreachable!(),
-                    };
+                    }
+                    _ => unreachable!(),
                 }
             } else {
                 break;
             }
         }
-        for (line_id, ((line, pos), (idx, st))) in chart.lines.iter_mut().zip(pos.iter()).zip(self.notes.iter()).enumerate() {
+        // ---- 评分（官方各 Control.Judge 的合并版）----
+        //
+        // 触发与匹配已经在上面做完，这里只按「按键与现在的时间差」决定出分 / 补 Miss。
+        // 官方在同一帧里也是「先把所有点击匹配完再统一评分」，所以同一帧内不会互相抢判定。
+        for (line_id, ((line, line_pos), (idx, st))) in chart.lines.iter_mut().zip(pos.iter()).zip(self.notes.iter_mut()).enumerate() {
             line.object.set_time(t);
+            // 长条交点的进度要用「判定线现在的高度」，渲染那一路也是在 update 里设它
+            line.height.set_time(t);
+            // 键盘 / 手柄没有真实触点：这一帧完全没有触点时才把按键当作被按住
+            let keyboard_only = self.key_down_count != 0 && line_pos.iter().all(|it| it.is_none());
             for id in &idx[*st..] {
                 let note = &mut line.notes[*id as usize];
-                let x_diff_max = res.config.touch_sim_half().unwrap_or((x_diff_max - NOTE_WIDTH_RATIO_BASE) + NOTE_WIDTH_RATIO_BASE * note.judge_scale as f64);
-                if let NoteKind::Hold { end_time, .. } = &note.kind {
-                    if let JudgeStatus::Hold(.., ref mut pre_judge, ref mut up_time) = note.judge {
-                        if (*end_time - t) / spd <= LIMIT_BAD {
-                            *pre_judge = true;
-                            continue;
-                        }
-                        let x = &mut note.object.translation.0;
-                        x.set_time(t);
-                        let x = x.now();
-                        if self.key_down_count == 0 && !pos.iter().any(|it| it.map_or(false, |it| (it.x - x).abs() <= x_diff_max as f32)) {
-                            if t > *up_time + UP_TOLERANCE {
-                                note.judge = JudgeStatus::Judged;
-                                judgements.push((Judgement::Miss, line_id, *id, None));
-                                #[cfg(feature = "play")]
-                                if res.config.health_mode.is_some() {
-                                    res.health.on_judge(Judgement::Miss);
-                                }
-                            } else if up_time.is_infinite() {
-                                *up_time = t;
-                            }
-                        } else {
-                            *up_time = f64::INFINITY;
-                        }
-                        continue;
-                    }
-                }
-                if !matches!(note.judge, JudgeStatus::NotJudged) {
-                    continue;
-                }
-                // process miss
-                let dt = (t - note.time) / spd;
-                if dt > LIMIT_BAD {
-                    // 「落点模拟」：渲染窗口开始（`play_start_time`）之前的按键真实玩法也按不到，
-                    // 按 AUTOPLAY 的惯例记 Perfect，否则一开录就是整片 Miss。
-                    if res.config.touch_sim && note.time <= res.config.play_start_time {
-                        note.judge = JudgeStatus::Judged;
-                        judgements.push((Judgement::Perfect, line_id, *id, None));
-                        // Berry 的长条按两个算：头尾各一。
-                        if res.info.berry_hold && matches!(note.kind, NoteKind::Hold { .. }) {
-                            judgements.push((Judgement::Perfect, line_id, *id, None));
-                        }
-                        continue;
-                    }
-                    note.judge = JudgeStatus::Judged;
-                    judgements.push((Judgement::Miss, line_id, *id, None));
-                    // Berry 的长条按两个算：一个都没按到时头尾一起记 Miss。
-                    if res.info.berry_hold && matches!(note.kind, NoteKind::Hold { .. }) {
-                        judgements.push((Judgement::Miss, line_id, *id, None));
-                    }
-                    #[cfg(feature = "play")]
-                    if res.config.health_mode.is_some() {
-                        res.health.on_judge(Judgement::Miss);
-                    }
-                    continue;
-                }
-                if -dt > LIMIT_BAD {
+                let dt = (note.time - t) / spd;
+                if dt > -w.match_early() {
+                    // 再往后的按键只会更晚，后面的不用看了
                     break;
                 }
-                // 滑键只认“手指按在屏幕上经过它”，真实输入靠 `key_down_count`；「落点模拟」的合成
-                // 手指不进那个计数，所以模拟时一律当作按着。
-                let finger_down = self.key_down_count != 0 || res.config.touch_sim;
-                if !matches!(note.kind, NoteKind::Drag) && (!finger_down || !matches!(note.kind, NoteKind::Flick)) {
+                let status = note.judge.clone();
+                if matches!(status, JudgeStatus::Judged) {
                     continue;
                 }
-                let dt = dt.abs();
-                let x = &mut note.object.translation.0;
-                x.set_time(t);
-                let x = x.now();
-                if finger_down
-                    || pos.iter().any(|it| {
-                        it.map_or(false, |it| {
-                            let dx = (it.x - x).abs() as f64;
-                            dx <= x_diff_max && dt <= (LIMIT_BAD - LIMIT_PERFECT * (dx - 0.9).max(0.))
-                        })
-                    })
-                {
-                    note.judge = JudgeStatus::PreJudge;
+                let note_x = {
+                    let x = &mut note.object.translation.0;
+                    x.set_time(t);
+                    x.now()
+                };
+                let kind = note.kind.clone();
+                let stretch = note.judge_stretch();
+                // 弧线 / 折线长条的条身会离开按键头：判定点要跟条身与判定线的交点走
+                let contact_x = if note.rotary_arc.is_some() || note.hold_path.is_some() {
+                    let line_height = line.height.now();
+                    let mut ctrl_obj = line.ctrl_obj.borrow_mut();
+                    note.init_ctrl_obj(&mut ctrl_obj, line_height);
+                    let spd = note.speed * ctrl_obj.y.now_opt().unwrap_or(1.) as f64;
+                    let height = line_height / res.aspect_ratio as f64 * spd;
+                    note_x + note.judge_body_offset(res, &ctrl_obj, height)
+                } else {
+                    note_x
+                };
+                // 这个按键的垂直判定里现在有没有手指
+                let touched = line_pos
+                    .iter()
+                    .flatten()
+                    .any(|p| (p.x - contact_x).abs() as f64 <= ranges.half(&kind, note.judge_scale, stretch));
+                let holding = touched || keyboard_only;
+                let off = -dt;
+                match kind {
+                    NoteKind::Click => {
+                        // 过了晚侧判定边界还没被匹配 → Miss。
+                        if off > w.tap[5] {
+                            finish_miss(res, note, line_id, *id, &mut judgements);
+                        }
+                    }
+                    NoteKind::Hold { end_time, .. } => match status {
+                        JudgeStatus::NotJudged => {
+                            if off > w.hold[5] {
+                                finish_miss(res, note, line_id, *id, &mut judgements);
+                            }
+                        }
+                        // 早 Bad 区间里点到的长条：等 |Δt| 进 good 再结算头部
+                        JudgeStatus::PreJudge => {
+                            if off >= w.hold[1] && off <= w.hold[4] {
+                                begin_hold(
+                                    res,
+                                    note,
+                                    &self.judgements,
+                                    line_id,
+                                    *id,
+                                    off >= w.hold[2] && off <= w.hold[3],
+                                    true,
+                                    t,
+                                    &mut judgements,
+                                );
+                            } else if off > w.hold[4] && t > end_time + HOLD_TAIL_LATE {
+                                // 「延迟 Miss」：头部一直没结算，要等过了尾部 0.25s 才 Miss
+                                finish_miss(res, note, line_id, *id, &mut judgements);
+                            }
+                        }
+                        JudgeStatus::Hold(perfect, at, diff, safe, scored) => {
+                            // 进了尾部前 0.22s 就结算（不受严判影响），所以尾部可以提前松手。
+                            // 分数只结算一次：这一帧时间跳得比较远、直接越过尾部时，这里也要先补上。
+                            let scored = if !scored && t > end_time - HOLD_TAIL_EARLY {
+                                let judge = if perfect {
+                                    Judgement::Perfect
+                                } else {
+                                    Judgement::Good
+                                };
+                                judgements.push((judge, line_id, *id, Some(diff)));
+                                #[cfg(feature = "play")]
+                                if res.config.health_mode.is_some() {
+                                    res.health.on_judge(judge);
+                                }
+                                true
+                            } else {
+                                scored
+                            };
+                            if t >= end_time {
+                                // 真实尾部走完才判掉。这里才换成 `Judged` 是因为 `Judged` 同时是
+                                // miss 的渲染状态（`note.rs` 里按 0.5 透明画），提前换上去会让
+                                // 成功按完的长条看起来像断连。
+                                note.judge = JudgeStatus::Judged;
+                            } else if scored {
+                                // 分数已经结算过：尾巴还在，保持按住的样子；手指离开也不再算断连
+                                note.judge = JudgeStatus::Hold(perfect, at, diff, HOLD_SAFE_TIME, true);
+                            } else if holding {
+                                // 手指还在判定范围内 → 抬手保护次数复位
+                                note.judge = JudgeStatus::Hold(perfect, at, diff, HOLD_SAFE_TIME, false);
+                            } else if safe <= 0. {
+                                // 抬手保护时间用完 → 断连
+                                finish_miss(res, note, line_id, *id, &mut judgements);
+                            } else {
+                                note.judge = JudgeStatus::Hold(perfect, at, diff, (safe - frame_dt).max(0.), false);
+                            }
+                        }
+                        JudgeStatus::Judged => {}
+                    },
+                    NoteKind::Drag => match status {
+                        JudgeStatus::NotJudged => {
+                            let grade = grade2(&w.drag, off);
+                            // 黄键只在 Perfect 带里被手指接住，超出 Perfect 边界直接 Miss
+                            if holding && grade == Some(Judgement::Perfect) {
+                                note.judge = JudgeStatus::PreJudge;
+                            } else if off > w.drag[1] {
+                                finish_miss(res, note, line_id, *id, &mut judgements);
+                            }
+                        }
+                        JudgeStatus::PreJudge => {
+                            // 匹配过就不会再 Miss（官方只会给它 Perfect）；手指一直不来也要结算，
+                            // 否则这个按键会永远停在待判状态、卡住整条判定线。
+                            if dt < SLIDE_SETTLE && (holding || off > w.drag[1]) {
+                                let judge = Judgement::Perfect;
+                                note.judge = JudgeStatus::Judged;
+                                judgements.push((judge, line_id, *id, Some(t)));
+                                #[cfg(feature = "play")]
+                                if res.config.health_mode.is_some() {
+                                    res.health.on_judge(judge);
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    NoteKind::Flick => match status {
+                        JudgeStatus::NotJudged => {
+                            if off > w.flick[1] + flick_late_acceptance {
+                                finish_miss(res, note, line_id, *id, &mut judgements);
+                            }
+                        }
+                        JudgeStatus::PreJudge => {
+                            if dt < SLIDE_SETTLE {
+                                let judge = Judgement::Perfect;
+                                note.judge = JudgeStatus::Judged;
+                                judgements.push((judge, line_id, *id, Some(t)));
+                                #[cfg(feature = "play")]
+                                if res.config.health_mode.is_some() {
+                                    res.health.on_judge(judge);
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
                 }
             }
-        }
-        // process pre-judge
-        for (line_id, (line, (idx, st))) in chart.lines.iter_mut().zip(self.notes.iter()).enumerate() {
-            line.object.set_time(t);
-            for id in &idx[*st..] {
-                let note = &mut line.notes[*id as usize];
-                if let JudgeStatus::Hold(perfect, .., diff, true, _) = note.judge {
-                    if let NoteKind::Hold { end_time, .. } = &note.kind {
-                        if *end_time <= t {
-                            note.judge = JudgeStatus::Judged;
-                            // 「谱面进岩浆」：判中的按键在谱面上方留一块岩浆
-                            note.lava.hit = true;
-                            let judge = if perfect { Judgement::Perfect } else { Judgement::Good };
-                            judgements.push((judge, line_id, *id, Some(diff)));
-                            #[cfg(feature = "play")]
-                            if res.config.health_mode.is_some() {
-                                res.health.on_judge(judge);
-                            }
-                            continue;
-                        }
-                    }
-                }
-                // TODO adjust
-                let ghost_t = t + LIMIT_GOOD;
-                if matches!(note.kind, NoteKind::Click) {
-                    if ghost_t < note.time {
-                        break;
-                    }
-                } else if t < note.time {
-                    continue;
-                }
-                if matches!(note.judge, JudgeStatus::PreJudge) {
-                    let diff = if let JudgeStatus::Hold(.., diff, _, _) = note.judge {
-                        Some(diff)
-                    } else {
-                        None
-                    };
-                    note.judge = JudgeStatus::Judged;
-                    if !matches!(note.kind, NoteKind::Click) {
-                        // 「谱面进岩浆」：判中的按键在谱面上方留一块岩浆
-                        note.lava.hit = true;
-                        judgements.push((Judgement::Perfect, line_id, *id, diff));
-                        #[cfg(feature = "play")]
-                        if res.config.health_mode.is_some() {
-                            res.health.on_judge(Judgement::Perfect);
-                        }
-                    }
-                }
+            // 游标跳过已经判完的按键，下一帧不用回头看
+            while *st < idx.len() && matches!(line.notes[idx[*st] as usize].judge, JudgeStatus::Judged) {
+                *st += 1;
             }
         }
         for (judgement, line_id, id, diff) in judgements {
@@ -1305,6 +1933,25 @@ impl Judge {
                 },
             );
             if matches!(note.kind, NoteKind::Hold { .. }) {
+                // 「Milthm 界面」：长条只在按下的那一刻放命中圈 + 少量散射；按住期间的
+                // 持续粒子由 `Note::update` 每几拍补，只补细条不再放圈（参考工程里长条
+                // 没有单独的判定圈，按「长条头就是一颗普通按键」处理）。
+                if res.config.render_ui_milthm
+                    && matches!(judgement, Judgement::Perfect | Judgement::Good)
+                {
+                    let is_perfect = matches!(judgement, Judgement::Perfect);
+                    let base = note
+                        .hit_fx_color
+                        .now_opt()
+                        .unwrap_or_else(|| Note::hit_fx_color(res, is_perfect, &note.kind));
+                    let color = match bpm_tint {
+                        Some((_, rgb)) => Color::new(rgb[0], rgb[1], rgb[2], base.a),
+                        None => base,
+                    };
+                    res.with_model(line_tr * note_transform, |res| {
+                        res.emit_hold_head(note.rotation(line), color)
+                    });
+                }
                 continue;
             }
             if match judgement {
@@ -1360,14 +2007,7 @@ impl Judge {
                 }
                 _ => false,
             } {
-                if note.danger_death().1 <= 0. {
-                    note.hitsound.play(res);
-                } else {
-                    eprintln!(
-                        "[water] 已溺水死亡 / 已被烧死的按键不再播放打击音效 note_t={:.3}",
-                        note.time
-                    );
-                }
+                note.hitsound.play(res);
             }
         }
         for (line, (idx, st)) in chart.lines.iter().zip(self.notes.iter_mut()) {
@@ -1378,20 +2018,8 @@ impl Judge {
                 *st += 1;
             }
         }
-        // 「落点模拟」：抬完的手指摘掉，剩下的落点交给渲染（`Chart::render` 画在按键之上）。
-        // 手指锚定的按键被判成 Miss / 已经结束时落点转红。
-        for finger in self.sim_fingers.iter_mut() {
-            if matches!(finger.phase, TouchPhase::Ended) {
-                finger.retired = true;
-            }
-        }
-        if res.config.touch_sim {
-            res.sim_touch_points.extend(self.sim_fingers.iter().filter(|it| !it.retired).map(|it| {
-                let (x, y, half) = it.chart;
-                let anchor = &chart.lines[it.anchor.0 as usize].notes[it.anchor.1 as usize];
-                (x, y, half, matches!(anchor.judge, JudgeStatus::Judged))
-            }));
-        }
+        self.touch_positions.clear();
+        self.touch_positions.extend(touches.iter().map(|touch| (touch.id, touch.position)));
         self.last_time = t / spd;
     }
 
@@ -1406,6 +2034,9 @@ impl Judge {
         };
         //let spd = res.config.speed;
         let mut judgements: Vec<(usize, u32, Option<PlanJudgement>)> = Vec::new();
+        // 「Milthm 界面」里这一帧刚按下的长条头：特效要等第一趟循环跑完再放（那时才借得到
+        // `&chart.lines` 算模型矩阵），而且只在按下那一刻放一次，尾端那次不放圈。
+        let mut hold_heads: Vec<(usize, u32)> = Vec::new();
         for (line_id, (line, (idx, st))) in chart.lines.iter_mut().zip(self.notes.iter_mut()).enumerate() {
             for id in &idx[*st..] {
                 let note = &mut line.notes[*id as usize];
@@ -1413,8 +2044,6 @@ impl Judge {
                     if let NoteKind::Hold { end_time, .. } = note.kind {
                         if t >= end_time {
                             note.judge = JudgeStatus::Judged;
-                            // 「谱面进岩浆」：判中的按键在谱面上方留一块岩浆
-                            note.lava.hit = true;
                             // 点名打 Good 的长条按下时就记在策略里，尾端按策略判；没点名的照旧 Perfect
                             let planned = self.plan.get(&(line_id as u32, *id)).copied().map(|it| match it {
                                 PlanJudgement::Bad => PlanJudgement::Miss,
@@ -1461,20 +2090,15 @@ impl Judge {
                         judgements.push((line_id, *id, None));
                     } else {
                         if note.time >= res.config.play_start_time && !res.disable_hit_fx {
-                            if note.danger_death().1 <= 0. {
-                                note.hitsound.play(res);
-                            } else {
-                                eprintln!(
-                                    "[water] 已溺水死亡 / 已被烧死的按键不再播放打击音效 note_t={:.3}",
-                                    note.time
-                                );
-                            }
+                            note.hitsound.play(res);
                         }
                         self.judgements.borrow_mut().push((t, line_id as _, *id, Err(true)));
                     }
                     // AutoPlay 无需输出打击时间差
-                    // JudgeStatus::Hold(true, t, (t - note.time) / spd, false, f32::INFINITY)
-                    JudgeStatus::Hold(true, t, judge_time, true, f64::INFINITY)
+                    if res.config.render_ui_milthm && !res.disable_hit_fx {
+                        hold_heads.push((line_id, *id));
+                    }
+                    JudgeStatus::Hold(true, t, judge_time, HOLD_SAFE_TIME, false)
                 } else {
                     judgements.push((line_id, *id, plan));
                     #[cfg(feature = "play")]
@@ -1485,8 +2109,6 @@ impl Judge {
                     }
                     JudgeStatus::Judged
                 };
-                // 「谱面进岩浆」：这一帧判中的按键在谱面上方留一块岩浆
-                note.lava.hit = true;
             }
             while idx
                 .get(*st)
@@ -1544,14 +2166,7 @@ impl Judge {
                             res.emit_at_origin(note.rotation(line), color)
                         });
                         if !res.config.all_bad {
-                            if note.danger_death().1 <= 0. {
-                                note.hitsound.play(res)
-                            } else {
-                                eprintln!(
-                                    "[water] 已溺水死亡 / 已被烧死的按键不再播放打击音效 note_t={:.3}",
-                                    note.time
-                                );
-                            }
+                            note.hitsound.play(res)
                         }
                     }
                 }
@@ -1574,99 +2189,32 @@ impl Judge {
                         res.with_model(line.now_transform(res, &chart.lines) * note_transform, |res| {
                             res.emit_at_origin(note.rotation(line), color)
                         });
-                        if note.danger_death().1 <= 0. {
-                            note.hitsound.play(res)
-                        } else {
-                            eprintln!(
-                                "[water] 已溺水死亡 / 已被烧死的按键不再播放打击音效 note_t={:.3}",
-                                note.time
-                            );
-                        }
+                        note.hitsound.play(res)
                     }
                 },
             };
         }
-    }
-
-    /// 「落点模拟」：替这一帧到点、还没被按过的按键各合成一根「自动点击的手指」。
-    ///
-    /// 落点在按下那一刻由按键中心算出，之后钉在屏幕上不再移动；手指按住期间由 `update` 塞进
-    /// 真实判定的触点列表，判定完全复用真实游玩那条链路 —— 所以长条被判定线带走会断连，而
-    /// 别的按键被带到这根手指底下时也能被它接住。
-    fn sim_fingers_update(&mut self, res: &mut Resource, chart: &mut Chart) {
-        let t = res.time;
-        let x_diff_max: f64 = if res.config.full_scrrn_judge() {
-            2. / res.config.chart_ratio as f64
-        } else {
-            0.21 / (16. / 9.) * 2.
-        };
-        // 上一帧已经抬完的摘掉。
-        self.sim_fingers.retain(|it| !it.retired);
-        // 手上的手指推进相位：到点就抬，否则第一帧之后一直是 Moved。
-        for finger in self.sim_fingers.iter_mut() {
-            finger.phase = if t >= finger.release {
-                TouchPhase::Ended
-            } else if matches!(finger.phase, TouchPhase::Started) {
-                TouchPhase::Moved
-            } else {
-                finger.phase
-            };
-        }
-        for line in chart.lines.iter_mut() {
+        // 「Milthm 界面」的长条头特效：按下那一刻放一次命中圈 + 少量散射（与点按同一个位置、
+        // 同一个颜色来源）。按住期间每几拍补的细条由 `Note::update` 自己发，不再放圈。
+        for (line_id, id) in hold_heads {
+            let line = &mut chart.lines[line_id];
             line.object.set_time(t);
-        }
-        // 这一帧该按下的按键。
-        let mut starts = Vec::new();
-        for (line_id, line) in chart.lines.iter().enumerate() {
-            for (note_id, note) in line.notes.iter().enumerate() {
-                if note.fake || note.time > t {
-                    continue;
-                }
-                if !matches!(note.judge, JudgeStatus::NotJudged | JudgeStatus::PreJudge) {
-                    continue;
-                }
-                let key = (line_id as u32, note_id as u32);
-                if !self.sim_pressed.contains(&key) {
-                    starts.push(key);
-                }
+            let note = &mut line.notes[id as usize];
+            note.object.set_time(t);
+            let line = &chart.lines[line_id];
+            let note = &line.notes[id as usize];
+            let mut note_transform = note.object.now(res);
+            if !note.above {
+                note_transform.append_nonuniform_scaling_mut(&Vector::new(1.0, -1.0));
             }
-        }
-        for (line_id, note_id) in starts {
-            let (rel, scale, note_time, release) = {
-                let note = &mut chart.lines[line_id as usize].notes[note_id as usize];
-                note.object.set_time(t);
-                let release = match note.kind {
-                    // 长条一直按到 HOLDTIME 结束（断连也不提前松手）。
-                    NoteKind::Hold { end_time, .. } => end_time,
-                    _ => note.time + 1e-3,
-                };
-                (note.object.now(res), note.judge_scale as f64, note.time, release)
-            };
-            let chart_pos = {
-                let line_tr = chart.lines[line_id as usize].now_transform(res, &chart.lines);
-                (line_tr * rel).transform_point(&Point::default())
-            };
-            // 判定半宽：默认与真实判定同一套（`(x_diff_max - NOTE_WIDTH) + NOTE_WIDTH * scale`），
-            // 也就是判定线把按键带离多远会断连 —— 画出来的方框就是这个范围；「落点宽度」填了就用它。
-            let half = res
-                .config
-                .touch_sim_half()
-                .map_or(((x_diff_max - NOTE_WIDTH_RATIO_BASE) + NOTE_WIDTH_RATIO_BASE * scale) as f32, |it| it as f32);
-            self.sim_fingers.push(SimFinger {
-                id: SIM_FINGER_ID_BASE | self.sim_finger_seq,
-                // `Touch::position` 的 y 轴与谱面相反。
-                pos: vec2(chart_pos.x, -chart_pos.y),
-                chart: (chart_pos.x, chart_pos.y, half),
-                anchor: (line_id, note_id),
-                release: release.max(note_time),
-                phase: TouchPhase::Started,
-                retired: false,
-            });
-            self.sim_finger_seq += 1;
-            self.sim_pressed.insert((line_id, note_id));
+            let color = note
+                .hit_fx_color
+                .now_opt()
+                .unwrap_or_else(|| Note::hit_fx_color(res, true, &note.kind));
+            let tr = line.now_transform(res, &chart.lines);
+            res.with_model(tr * note_transform, |res| res.emit_hold_head(note.rotation(line), color));
         }
     }
-
 
     pub fn commit_all(&mut self, chart: &mut Chart) {
         for note in chart
@@ -1913,5 +2461,15 @@ mod tests {
         assert!(!finger_blocked(&mut blocked, 7, Started, false), "复用的 id 不带旧标记");
         assert!(finger_blocked(&mut blocked, 7, Moved, true), "重新按进噪域又挡住");
         assert!(!finger_blocked(&mut blocked, 7, Cancelled, true), "取消解除");
+    }
+
+    /// 点击的微小位移不能升级成扫键；离开按下位置足够远才允许扫键。
+    #[test]
+    fn sweep_requires_slide_not_click() {
+        let mut tracker = FlickTracker::new(380, 0., Point::new(0., 0.));
+        tracker.push(0.016, Point::new(0.05, 0.));
+        assert!(!tracker.sliding, "点击内的小位移不算滑动");
+        tracker.push(0.032, Point::new(0.15, 0.));
+        assert!(tracker.sliding, "离开点击范围后算滑动");
     }
 }

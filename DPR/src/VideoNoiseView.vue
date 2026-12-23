@@ -16,18 +16,20 @@ import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 
 import { invoke } from '@tauri-apps/api/core';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import * as dialog from '@tauri-apps/plugin-dialog';
 import { useStorage } from '@vueuse/core';
+
+import { pickLocalPaths } from '@/pick';
 
 import CfgField from '@/components/CfgField.vue';
 import CfgSlider from '@/components/CfgSlider.vue';
 import CfgSwitch from '@/components/CfgSwitch.vue';
+import HeroEmpty from '@/components/HeroEmpty.vue';
 import PhiGroup from '@/components/PhiGroup.vue';
 import PhiSection from '@/components/PhiSection.vue';
 import { readChartConfig, withChartConfig } from '@/chartConfig';
-import { toast, toastError } from '@/common';
-import { pickLocalPaths } from '@/pick';
+import { applyCouplings } from '@/config/couplings';
+import { toast, toastError, useWindowListen } from '@/common';
 import { chartModMarker, chartSideOf } from '@/config/chartSide';
 import { DEFAULT_RENDER_CONFIG } from '@/model';
 import type { ChartInfo, RenderConfig } from '@/model';
@@ -285,6 +287,14 @@ async function restoreVideo() {
   }
 }
 
+/** 点格式标签清掉已导入的视频，回到空态 */
+function clearVideo() {
+  videoPath.value = '';
+  meta.value = null;
+  report.value = null;
+  fileHovering.value = false;
+}
+
 async function pickOutputDir() {
   const picked = await dialog.open({ multiple: false, directory: true });
   if (typeof picked === 'string') params.value.outputDir = picked;
@@ -366,7 +376,7 @@ async function previewOutput(row: ToolOutput) {
       // 谱面自带的配置读不出来不该挡住预览：按「没带这份配置」处理，原因照旧提示
       fail(error);
     }
-    const config = withChartConfig(workingRenderConfig(), forced);
+    const config = applyCouplings(withChartConfig(workingRenderConfig(), forced));
     const info = { ...parsed, ...chartSideOf(config, chartModMarker(config, t, parsed.difficulty)) };
     await invoke('preview_chart', { params: { path: row.path, info, config } });
   } catch (error) {
@@ -454,7 +464,14 @@ async function generate() {
 
 /* ----------------------------- 页面生命周期 ----------------------------- */
 
-const unlisteners: UnlistenFn[] = [];
+useWindowListen('tauri://drag-over', () => (fileHovering.value = true));
+useWindowListen('tauri://drag-leave', () => (fileHovering.value = false));
+useWindowListen<{ paths: string[] }>('tauri://drag-drop', async (event) => {
+  if (router.currentRoute.value.name !== 'noise-player') return;
+  fileHovering.value = false;
+  const path = event.payload.paths[0];
+  if (path) await loadVideo(path);
+});
 
 // 换了输出目录就要换一批文件列表（`useStorage` 的值在别页也可能被改，所以走 watch）
 watch(
@@ -472,18 +489,6 @@ onMounted(async () => {
   invoke<string>('get_app_dir')
     .then((dir) => (appDir.value = dir))
     .catch(() => {});
-
-  // 拖进来的第一个视频直接当输入（与渲染页 / 批量页同一个事件源；那两页已改成离开即解绑，
-  // 所以这里能安心收自己的 drop）
-  unlisteners.push(await listen('tauri://drag-over', () => (fileHovering.value = true)));
-  unlisteners.push(await listen('tauri://drag-leave', () => (fileHovering.value = false)));
-  unlisteners.push(
-    await listen('tauri://drag-drop', async (event) => {
-      fileHovering.value = false;
-      const path = (event.payload as { paths: string[] }).paths[0];
-      if (path) await loadVideo(path);
-    }),
-  );
 
   // 上一次的转换可能还在跑（切走再回来），接着把它的进度显示出来
   try {
@@ -504,7 +509,6 @@ onMounted(async () => {
 
 onUnmounted(() => {
   stopProgress();
-  for (const unlisten of unlisteners) unlisten();
 });
 </script>
 
@@ -515,22 +519,29 @@ onUnmounted(() => {
       <div class="config-root">
         <!-- 视频横幅：位置与渲染页顶部的曲目信息一致（那里放曲绘，这里放视频信息）。
              左边两行是文件名与路径，四项信息靠右、在横幅里纵向居中。这里只收拖放，没有「选择视频」按钮。 -->
-        <section class="vn-hero" :class="{ 'vn-hero--drop': fileHovering }" role="button" tabindex="0" @click="pickVideo">
-          <template v-if="meta">
-            <span class="vn-hero__name" :title="videoPath">{{ videoName }}</span>
-            <span class="vn-hero__path" :title="videoPath">{{ videoPath }}</span>
-            <span class="vn-hero__info">
-              <span class="vn-hero__pair"><span class="vn-hero__k">{{ t('vn-duration') }}</span>{{ infoNumber(meta.duration, 2) }} s</span>
-              <span class="vn-hero__pair"><span class="vn-hero__k">{{ t('vn-resolution') }}</span>{{ meta.width }}×{{ meta.height }}</span>
-              <span class="vn-hero__pair"><span class="vn-hero__k">{{ t('vn-fps') }}</span>{{ infoNumber(meta.fps, 2) }}</span>
-              <span class="vn-hero__pair"><span class="vn-hero__k">{{ t('vn-audio') }}</span>{{ meta.hasAudio ? t('vn-audio-yes') : t('vn-audio-no') }}</span>
-            </span>
-          </template>
-          <span v-else class="vn-hero__empty">{{ t('vn-drop-video') }}</span>
+        <HeroEmpty
+          v-if="!meta"
+          class="vn-hero-empty"
+          :class="{ 'vn-hero--drop': fileHovering }"
+          format="视频文件"
+          :hint="t('vn-drop-video')"
+          @pick="pickVideo"
+          @clear="clearVideo"
+        />
+        <section v-else class="vn-hero" :class="{ 'vn-hero--drop': fileHovering }" role="button" tabindex="0" @click="pickVideo">
+          <button type="button" class="vn-hero__format" @click.stop="clearVideo">视频文件</button>
+          <span class="vn-hero__name" :title="videoPath">{{ videoName }}</span>
+          <span class="vn-hero__path" :title="videoPath">{{ videoPath }}</span>
+          <span class="vn-hero__info">
+            <span class="vn-hero__pair"><span class="vn-hero__k">{{ t('vn-duration') }}</span>{{ infoNumber(meta.duration, 2) }} s</span>
+            <span class="vn-hero__pair"><span class="vn-hero__k">{{ t('vn-resolution') }}</span>{{ meta.width }}×{{ meta.height }}</span>
+            <span class="vn-hero__pair"><span class="vn-hero__k">{{ t('vn-fps') }}</span>{{ infoNumber(meta.fps, 2) }}</span>
+            <span class="vn-hero__pair"><span class="vn-hero__k">{{ t('vn-audio') }}</span>{{ meta.hasAudio ? t('vn-audio-yes') : t('vn-audio-no') }}</span>
+          </span>
         </section>
 
         <!-- 一、生成配置（采样与输出） -->
-        <PhiGroup id="grp-vn-config" :title="t('vn-config')">
+        <PhiGroup id="grp-vn-config" :title="t('vn-config')" :disabled="!videoPath">
           <PhiSection id="sec-vn-grid" :title="t('vn-grid')">
             <div class="cfg-grid">
               <CfgSlider
@@ -541,6 +552,9 @@ onUnmounted(() => {
                 :min="1"
                 :max="100"
                 :step="1"
+                :default="DEFAULTS.densityPct"
+                unit="%"
+                range="1~100"
               ></CfgSlider>
               <CfgSlider
                 v-model="params.rate"
@@ -549,6 +563,9 @@ onUnmounted(() => {
                 :min="1"
                 :max="maxRate"
                 :step="1"
+                :default="DEFAULTS.rate"
+                unit="帧/秒"
+                :range="'1~' + maxRate"
               ></CfgSlider>
               <CfgSlider
                 v-model="params.tolerance"
@@ -557,6 +574,8 @@ onUnmounted(() => {
                 :min="0"
                 :max="64"
                 :step="1"
+                :default="DEFAULTS.tolerance"
+                range="0~64"
               ></CfgSlider>
             </div>
           </PhiSection>
@@ -564,7 +583,7 @@ onUnmounted(() => {
           <PhiSection id="sec-vn-output" :title="t('vn-output-config')">
             <!-- 六项挤进同一个 cfg-grid：中途换 grid 会让 1/3、2/3 处的竖线断开 -->
             <div class="cfg-grid">
-              <CfgField :label="t('vn-aspect')" :tip="t('vn-aspect-tip')">
+              <CfgField :label="t('vn-aspect')" :tip="t('vn-aspect-tip')" :default="t('vn-aspect-original')">
                 <v-select
                   density="compact"
                   hide-details="auto"
@@ -574,22 +593,22 @@ onUnmounted(() => {
                   v-model="params.aspect"
                 ></v-select>
               </CfgField>
-              <CfgField :label="t('vn-start')">
+              <CfgField :label="t('vn-start')" :tip="t('vn-start-tip')" :default="'0 秒'">
                 <v-text-field density="compact" hide-details="auto" type="number" v-model.number="params.start"></v-text-field>
               </CfgField>
-              <CfgField :label="t('vn-end')">
+              <CfgField :label="t('vn-end')" :tip="t('vn-end-tip')" :default="'0 秒'">
                 <v-text-field density="compact" hide-details="auto" type="number" v-model.number="params.end"></v-text-field>
               </CfgField>
-              <CfgField :label="t('vn-name')">
+              <CfgField :label="t('vn-name')" :tip="t('vn-name-tip')" :default="''">
                 <v-text-field density="compact" hide-details="auto" v-model="params.name"></v-text-field>
               </CfgField>
-              <CfgSwitch :label="t('vn-keep-audio')" v-model="params.keepAudio"></CfgSwitch>
+              <CfgSwitch :label="t('vn-keep-audio')" :tip="t('vn-keep-audio-tip')" v-model="params.keepAudio" :default="DEFAULTS.keepAudio"></CfgSwitch>
             </div>
           </PhiSection>
         </PhiGroup>
 
         <!-- 二、输出列表 -->
-        <PhiGroup id="grp-vn-list" :title="t('vn-list')">
+        <PhiGroup id="grp-vn-list" :title="t('vn-list')" :disabled="!outputs.length">
           <v-table v-if="outputs.length" class="vn-table" density="compact">
             <thead>
               <tr>
@@ -716,13 +735,52 @@ onUnmounted(() => {
   margin-bottom: var(--phi-space-4);
   border-radius: var(--phi-radius-md);
   background: var(--phi-bg-layer-2);
-  padding: var(--phi-space-3) var(--phi-space-5);
+  padding: calc(var(--phi-space-3) + 8px) var(--phi-space-5) var(--phi-space-3);
+  position: relative;
   overflow: hidden;
   cursor: pointer;
 }
 
-.vn-hero--drop {
-  outline: 1px dashed var(--phi-accent);
+.vn-hero__format {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 2;
+  padding: 2px 8px;
+  border: 0;
+  background: color-mix(in srgb, var(--phi-bg-layer-3) 88%, transparent);
+  color: var(--phi-label-caption);
+  font-family: inherit;
+  font-size: 0.68rem;
+  line-height: 1.35;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  cursor: pointer;
+  border-top-left-radius: var(--phi-radius-md);
+}
+
+.vn-hero__format:hover {
+  color: var(--phi-label-primary);
+}
+
+.vn-hero--drop::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  border: 1px dashed var(--phi-accent);
+  pointer-events: none;
+}
+
+/* 与转谱页一致：拖入时虚线框四角完整显示，不被横幅的圆角裁掉 */
+.render-view .vn-hero--drop {
+  overflow: visible;
+}
+
+/* 空态用公共的 `HeroEmpty`，只保留横幅自己的外边距与圆角 */
+.vn-hero-empty {
+  margin-bottom: var(--phi-space-4);
+  border-radius: var(--phi-radius-md);
 }
 
 /* 横幅左边只留文件名与路径 */
@@ -769,13 +827,6 @@ onUnmounted(() => {
   line-height: 1.35;
   color: var(--phi-label-caption);
   user-select: text;
-}
-
-.vn-hero__empty {
-  grid-area: 1 / 1 / span 2 / span 2;
-  justify-self: center;
-  font-size: 0.95rem;
-  color: var(--phi-label-tertiary);
 }
 
 /* 输出目录框里写的是默认路径（用户没自己选过）时按灰字显示，跟设置页那几格一致 */
@@ -854,5 +905,10 @@ onUnmounted(() => {
 .gradient-primary {
   background: var(--phi-accent) !important;
   color: var(--phi-label-inverted) !important;
+}
+
+.gradient-primary.v-btn--disabled {
+  background: var(--phi-bg-layer-3) !important;
+  color: var(--phi-label-caption) !important;
 }
 </style>

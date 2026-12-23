@@ -13,8 +13,16 @@ import { fileURLToPath } from 'node:url';
 const here = dirname(fileURLToPath(import.meta.url));
 const dpr = join(here, '..');
 const repo = join(dpr, '..');
-const target = process.env.CARGO_TARGET_DIR || join(repo, '..', 'target');
 const windows = process.platform === 'win32';
+
+// 构建目录不能假设是「仓库的上一级」：那是本机 .cargo/config.toml 把 target-dir
+// 配到工作区根才有的布局，新 clone 的默认位置是 <仓库>\target。先看 CARGO_TARGET_DIR，
+// 再依次试这两处，用实际产物定位 —— 构建成功却去别处找 dll 的报错很难查。
+const targetCandidates = [
+  process.env.CARGO_TARGET_DIR,
+  join(repo, 'target'),
+  join(repo, '..', 'target'),
+].filter(Boolean);
 
 function run(command, args, cwd) {
   const result = spawnSync(command, args, { cwd, stdio: 'inherit', shell: windows });
@@ -24,19 +32,16 @@ function run(command, args, cwd) {
   }
 }
 
-// pez-icon 是 Windows 资源管理器缩略图处理器，仅 Windows 构建需要；
-// 安卓 / Linux / macOS 上跳过（cdylib 产物名也不是 .dll），只跑前端构建。
-if (windows) {
-  run('cargo', ['build', '-p', 'dpr-pez-icon', '--release'], repo);
+run('cargo', ['build', '-p', 'dpr-pez-icon', '--release'], repo);
 
-  const built = join(target, 'release', 'dpr_pez_icon.dll');
-  if (!existsSync(built)) {
-    console.error(`[pez-icon] 找不到 ${built}`);
-    process.exit(1);
-  }
-  const dest = join(dpr, 'src-tauri', 'pez-icon', 'pez_icon.dll');
-  mkdirSync(dirname(dest), { recursive: true });
-  copyFileSync(built, dest);
+const builtCandidates = targetCandidates.map((dir) => join(dir, 'release', 'dpr_pez_icon.dll'));
+const built = builtCandidates.find((path) => existsSync(path));
+if (!built) {
+  console.error(`[pez-icon] 找不到 dpr_pez_icon.dll，试过：\n${builtCandidates.join('\n')}`);
+  process.exit(1);
 }
+const dest = join(dpr, 'src-tauri', 'pez-icon', 'pez_icon.dll');
+mkdirSync(dirname(dest), { recursive: true });
+copyFileSync(built, dest);
 
 run('pnpm', ['build'], dpr);

@@ -892,6 +892,7 @@ fn new_note(time: f64, x: f32, above: bool, fake: bool) -> Note {
         time,
         height: 0.,
         speed: 1.,
+        depth: NoteKind::Click.depth(),
         above,
         multiple_hint: false,
         fake,
@@ -902,8 +903,6 @@ fn new_note(time: f64, x: f32, above: bool, fake: bool) -> Note {
         protected: false,
         hidden: false,
         pure_config_noise: false,
-        water: Default::default(),
-        lava: Default::default(),
         rotary_arc: None,
         hold_path: None,
     }

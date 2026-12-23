@@ -56,7 +56,7 @@ impl UnlockScene {
             .await?;
         let video = Video::new(bytes, 0., ScaleType::Inside, Anim::new(vec![Keyframe::new(0., 1., 0)]), Anim::default())?;
         let clip = demux_audio(video.video_file().path().to_str().unwrap())?;
-        let music_length = clip.as_ref().map_or(0., AudioClip::length);
+        let music_length = clip.as_ref().map_or(0., |clip| AudioClip::length(clip) as f64);
 
         let bgm = match clip {
             Some(clip) => {

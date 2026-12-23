@@ -42,6 +42,18 @@
             <!-- tauri-file-associations. AUTO-GENERATED. DO NOT REMOVE. -->
         </activity>
 
+        <!-- 游玩 / 预览：独占全屏的 GL 窗口。跑在独立的 `:play` 进程里，
+             GL 出问题不会把 WebView 主界面一起带走；退出时整进程结束。 -->
+        <activity
+            android:name=".PlayActivity"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|density"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:process=":play"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+            android:label="@string/main_activity_title" />
+
         <service
             android:name=".KeepAliveService"
             android:exported="false"

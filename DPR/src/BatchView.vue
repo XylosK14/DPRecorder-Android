@@ -28,12 +28,13 @@ import { useI18n } from 'vue-i18n';
 import { invoke } from '@tauri-apps/api/core';
 import { pickChartPath } from './pick';
 
-import { toastError, toast } from './common';
+import { toastError, toast, useWindowListen } from './common';
 import { formatLvl, formatLvlInText } from './lvl';
 import { diffTier, diffLvl } from './tasks';
 import { DEFAULT_RENDER_CONFIG, type ChartInfo, type RenderConfig, type RenderChart, type Preset, type FileDropEvent, type Task } from './model';
 import { sameRenderConfig } from './config/useRenderConfig';
 import { alignResolution } from './config/resolution';
+import { applyCouplings } from './config/couplings';
 import { chartModMarker, chartSideOf } from './config/chartSide';
 import { readChartConfig, withChartConfig } from './chartConfig';
 import { jumpToFirstError, type FormError } from './formError';
@@ -46,7 +47,6 @@ import ChartHero from './components/ChartHero.vue';
 import ChartInfoForm from './components/ChartInfoForm.vue';
 import ChartThumb from './components/ChartThumb.vue';
 
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 const { t } = useI18n();
 
@@ -208,9 +208,16 @@ function measurePresetDialogWidth() {
   const base = content?.clientWidth || window.innerWidth;
   presetDialogWidth.value = Math.max(480, base);
 }
-const disSelectStartRender = useStorage<boolean>(storageKey('BatchView.disSelectStartRender'), true);
-const removeStartRender = useStorage<boolean>(storageKey('BatchView.removeStartRender'), false);
-const removeAfterRender = useStorage<boolean>(storageKey('BatchView.removeAfterRender'), false);
+/** 批量渲染三条处理选项的出厂值（同时喂 useStorage 与悬停提示里的默认值格） */
+const BATCH_DEFAULTS = {
+  disSelectStartRender: true,
+  removeStartRender: false,
+  removeAfterRender: false,
+};
+
+const disSelectStartRender = useStorage<boolean>(storageKey('BatchView.disSelectStartRender'), BATCH_DEFAULTS.disSelectStartRender);
+const removeStartRender = useStorage<boolean>(storageKey('BatchView.removeStartRender'), BATCH_DEFAULTS.removeStartRender);
+const removeAfterRender = useStorage<boolean>(storageKey('BatchView.removeAfterRender'), BATCH_DEFAULTS.removeAfterRender);
 
 async function loadCharts(files: string[]) {
   loadingParsingChart.value = true;
@@ -225,6 +232,7 @@ async function loadCharts(files: string[]) {
         id: nextChartId(),
         path: path,
         isSelect: true,
+        selectSeq: nextSelectSeq(),
         taskId: null,
         output: '',
         status: { type: 'null' },
@@ -275,24 +283,22 @@ const selectedCount = computed(() => charts.value.filter((chart) => chart.isSele
 
 const fileHovering = ref(false);
 let files: string[] = [];
-/** 拖入导入谱面的监听：和渲染页一样是挂在窗口上的，页面销毁时要解绑，
- *  否则切到别的页面拖文件仍会走到 loadCharts（在「工具」页拖视频就会报读取谱面失败）。 */
-const dropUnlisteners: UnlistenFn[] = [];
-listen('tauri://drag-over', () => {
+useWindowListen('tauri://drag-over', () => {
   if (loadingParsingChart.value) return;
   fileHovering.value = true
-}).then((unlisten) => dropUnlisteners.push(unlisten));
-listen('tauri://drag-leave', () => {
+});
+useWindowListen('tauri://drag-leave', () => {
   fileHovering.value = false
-}).then((unlisten) => dropUnlisteners.push(unlisten));
-listen('tauri://drag-drop', async (event) => {
+});
+useWindowListen<FileDropEvent>('tauri://drag-drop', async (event) => {
+  if (router.currentRoute.value.name !== 'batch') return;
   fileHovering.value = false
-  const newFiles = (event.payload as FileDropEvent).paths;
+  const newFiles = event.payload.paths;
   files.push(...newFiles);
   if (loadingParsingChart.value) return;
   await loadCharts(files);
   files = [];
-}).then((unlisten) => dropUnlisteners.push(unlisten));
+});
 
 /** 手机上没有拖放：点空列表就弹系统文件选择器，选完走和拖入完全一样的 loadCharts。 */
 async function pickCharts() {
@@ -321,6 +327,8 @@ async function buildParams(chart: RenderChart) {
   // 否则按比值把分辨率对齐 —— 预设里那份可能是老版本存的「4 : 3 配 1920×1080」，
   // 直接拿去渲染会得到 16 : 9 的画幅加左右黑边（见 `alignResolution`）。
   if (!forced?.resolution) config = alignResolution(config);
+  // 预设里存的是用户原先的选择，压制关系（拖影压背景/抗锯齿、罗马音压中文…）在发请求这一刻才算。
+  config = applyCouplings(config);
   // 预览片段窗口不超过 15 秒：预览开始 / 结束时间现在是**配置项**，所以这条校验跟着配置走
   // （渲染页那边由 ConfigView.buildConfig() 保证；批量页直接读预设里那份 config）。
   if (config.previewEnd && config.previewEnd - config.previewStart > 15) {
@@ -356,7 +364,7 @@ async function postRender(chart: RenderChart) {
     toastError(e);
     return false;
   }
-  if (disSelectStartRender.value) chart.isSelect = false;
+  if (disSelectStartRender.value) markUnselect(chart);
   return true;
 }
 
@@ -489,14 +497,35 @@ async function checkInfo(chart: RenderChart) {
 
 function selectAll() {
   filteredCharts.value.forEach(chart => {
-    chart.isSelect = true
+    markSelect(chart)
   })
 }
 
 function selectInvert() {
   filteredCharts.value.forEach(chart => {
-    chart.isSelect = !chart.isSelect
+    toggleSelect(chart)
   })
+}
+
+/** 下一个勾选序号：比列表里现有的最大序号再大 1，重开程序后接着往后数，不会和旧序号撞上。 */
+function nextSelectSeq() {
+  return charts.value.reduce((max, chart) => Math.max(max, chart.selectSeq ?? 0), 0) + 1;
+}
+
+/** 勾上并记下顺序：谱面融合要拿最后勾的那张当基谱（音乐、曲绘、曲名）。 */
+function markSelect(chart: RenderChart) {
+  chart.isSelect = true;
+  chart.selectSeq = nextSelectSeq();
+}
+
+function markUnselect(chart: RenderChart) {
+  chart.isSelect = false;
+  chart.selectSeq = undefined;
+}
+
+function toggleSelect(chart: RenderChart) {
+  if (chart.isSelect) markUnselect(chart);
+  else markSelect(chart);
 }
 
 const configView = ref<typeof ConfigView>();
@@ -661,8 +690,6 @@ await updateList();
 const updateTask = setInterval(updateList, 700);
 onUnmounted(() => {
   clearInterval(updateTask);
-  for (const unlisten of dropUnlisteners) unlisten();
-  dropUnlisteners.length = 0;
 });
 </script>
 
@@ -688,7 +715,7 @@ onUnmounted(() => {
             class="batch-item__check"
             :class="{ 'batch-item__check--on': item.isSelect, 'batch-item__check--pinned': expandAll }"
             @mousedown.prevent
-            @click.stop="item.isSelect = !item.isSelect"
+            @click.stop="toggleSelect(item)"
           >
             <v-checkbox-btn :model-value="item.isSelect" density="compact" :ripple="false"></v-checkbox-btn>
           </span>
@@ -704,7 +731,7 @@ onUnmounted(() => {
                 class="batch-item__check batch-item__check--inline"
                 :class="{ 'batch-item__check--on': item.isSelect }"
                 @mousedown.prevent
-                @click.stop="item.isSelect = !item.isSelect"
+                @click.stop="toggleSelect(item)"
               >
                 <v-checkbox-btn :model-value="item.isSelect" density="compact" :ripple="false"></v-checkbox-btn>
               </span>
@@ -832,9 +859,9 @@ onUnmounted(() => {
 
         <v-spacer />
 
-        <CfgSwitch small :label="t('dis-select-start-render')" v-model="disSelectStartRender" />
-        <CfgSwitch small :label="t('remove-start-render')" v-model="removeStartRender" />
-        <CfgSwitch small :label="t('remove-after-render')" v-model="removeAfterRender" />
+        <CfgSwitch small :label="t('dis-select-start-render')" :tip="t('dis-select-start-render-tip')" v-model="disSelectStartRender" :default="BATCH_DEFAULTS.disSelectStartRender" />
+        <CfgSwitch small :label="t('remove-start-render')" :tip="t('remove-start-render-tip')" v-model="removeStartRender" :default="BATCH_DEFAULTS.removeStartRender" />
+        <CfgSwitch small :label="t('remove-after-render')" :tip="t('remove-after-render-tip')" v-model="removeAfterRender" :default="BATCH_DEFAULTS.removeAfterRender" />
       </div>
 
       <div class="batch-view__bar batch-view__bar--foot">

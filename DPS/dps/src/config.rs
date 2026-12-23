@@ -1,7 +1,7 @@
 use std::fmt;
 
 use bitflags::bitflags;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 // 只有 `play` 构建里才有 `health_mode` 这个字段（见下面的 `Config`）。
 #[cfg(feature = "play")]
@@ -15,7 +15,133 @@ bitflags! {
         const FLIP_X = 2;
         const FADE_OUT = 4;
         const FULL_SCREEN_JUDGE = 8;
+        const STRICT_JUDGE = 16;
+        const CUSTOM_JUDGE = 32;
+        const SWEEP_JUDGE = 64;
     }
+}
+
+/// 自定义判定窗口。每项单位是毫秒，提前为负、延后为正，表示各档位的外边界。
+///
+/// TAP / HOLD 依次是 `[BAD-, GOOD-, PERFECT-, PERFECT+, GOOD+, BAD+]`；
+/// FLICK / DRAG 依次是 `[PERFECT-, PERFECT+]`。超出边界不匹配，之后按漏键补 Miss。
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Debug)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CustomJudgeWindows {
+    #[serde(deserialize_with = "deserialize_bounds6")]
+    pub tap: [f32; 6],
+    #[serde(deserialize_with = "deserialize_bounds6")]
+    pub hold: [f32; 6],
+    #[serde(deserialize_with = "deserialize_bounds2")]
+    pub flick: [f32; 2],
+    #[serde(deserialize_with = "deserialize_bounds2")]
+    pub drag: [f32; 2],
+}
+
+impl Default for CustomJudgeWindows {
+    fn default() -> Self {
+        Self {
+            tap: [-220., -180., -80., 80., 180., 220.],
+            hold: [-220., -180., -80., 80., 180., 220.],
+            flick: [-140., 140.],
+            drag: [-100., 100.],
+        }
+    }
+}
+
+impl CustomJudgeWindows {
+    /// 严判预设的界面初值（不含低帧率补偿，仅用于自定义模式的起点）。
+    pub fn strict() -> Self {
+        Self {
+            tap: [-140., -90., -40., 40., 90., 140.],
+            hold: [-140., -90., -40., 40., 90., 140.],
+            flick: [-70., 70.],
+            drag: [-100., 100.],
+        }
+    }
+
+    /// 边界必须有限、两侧各自单调，且提前为负 / 延后为正。
+    pub fn is_valid(&self) -> bool {
+        let finite = self
+            .tap
+            .iter()
+            .chain(self.hold.iter())
+            .chain(self.flick.iter())
+            .chain(self.drag.iter())
+            .all(|v| v.is_finite());
+        finite
+            && ordered_bounds6(&self.tap)
+            && ordered_bounds6(&self.hold)
+            && ordered_bounds2(&self.flick)
+            && ordered_bounds2(&self.drag)
+    }
+
+    /// 把手工改坏或乱序的边界修成合法值，避免判定窗口出现空区间或反向匹配。
+    pub fn sanitized(&self) -> Self {
+        Self {
+            tap: sanitize_bounds6(&self.tap),
+            hold: sanitize_bounds6(&self.hold),
+            flick: sanitize_bounds2(&self.flick),
+            drag: sanitize_bounds2(&self.drag),
+        }
+    }
+}
+
+fn deserialize_bounds6<'de, D>(deserializer: D) -> Result<[f32; 6], D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let values = Vec::<f32>::deserialize(deserializer)?;
+    // 旧配置多存了最外侧的 MISS 边界，读入时丢掉它们。
+    let inner: &[f32] = match values.len() {
+        6 => &values,
+        8 => &values[1..7],
+        len => return Err(serde::de::Error::invalid_length(len, &"6 个边界")),
+    };
+    Ok([inner[0], inner[1], inner[2], inner[3], inner[4], inner[5]])
+}
+
+fn deserialize_bounds2<'de, D>(deserializer: D) -> Result<[f32; 2], D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let values = Vec::<f32>::deserialize(deserializer)?;
+    let inner: &[f32] = match values.len() {
+        2 => &values,
+        4 => &values[1..3],
+        len => return Err(serde::de::Error::invalid_length(len, &"2 个边界")),
+    };
+    Ok([inner[0], inner[1]])
+}
+
+fn ordered_bounds6(v: &[f32; 6]) -> bool {
+    v.windows(2).all(|w| w[0] <= w[1]) && v[2] <= 0.0 && 0.0 <= v[3]
+}
+
+fn ordered_bounds2(v: &[f32; 2]) -> bool {
+    v[0] <= 0.0 && 0.0 <= v[1]
+}
+
+fn sanitize_bounds6(v: &[f32; 6]) -> [f32; 6] {
+    let clean = |x: f32| if x.is_finite() { x } else { 0.0 };
+    let mut early = [
+        clean(v[0]).min(0.0),
+        clean(v[1]).min(0.0),
+        clean(v[2]).min(0.0),
+    ];
+    let mut late = [
+        clean(v[3]).max(0.0),
+        clean(v[4]).max(0.0),
+        clean(v[5]).max(0.0),
+    ];
+    early.sort_by(f32::total_cmp);
+    late.sort_by(f32::total_cmp);
+    [early[0], early[1], early[2], late[0], late[1], late[2]]
+}
+
+fn sanitize_bounds2(v: &[f32; 2]) -> [f32; 2] {
+    let clean = |x: f32| if x.is_finite() { x } else { 0.0 };
+    [clean(v[0]).min(0.0), clean(v[1]).max(0.0)]
 }
 
 #[derive(Clone, Deserialize, Serialize, Default, Debug)]
@@ -124,20 +250,27 @@ pub struct Config {
     pub effect_chart_input: bool,
     pub all_good: bool,
     pub all_bad: bool,
-    /// 「落点模拟」：只在 AUTOPLAY 下生效。
-    ///
-    /// 关掉时 AUTOPLAY 一律给 Perfect；打开时 HOLD 的落点不再跟手 —— 按下那一刻把落点钉在长条
-    /// 中心，之后长条自己移动，移出判定范围就按真实游玩那样在 `UP_TOLERANCE` 之后断连（Miss）。
-    /// 用来检查长条的移动会不会导致断连。
-    pub touch_sim: bool,
-    /// 「落点宽度」：模拟出来的落点（画成一颗半透明的蓝色球）的半径，谱面坐标。它同时是断连判据 ——
-    /// 判定线把按键带离球心超过它就断连。0 表示跟随判定范围（按按键宽度算），默认 0.12。
-    pub touch_sim_width: f32,
     pub double_click_to_pause: bool,
     pub fxaa: bool,
     pub interactive: bool,
     pub note_scale: f32,
+    /// 「统一缩放」：各键型贴图按同一比例缩放，关掉时按各自宽高比拉伸
+    pub note_uniform_scale: bool,
+    /// 「长按局部遮挡」：长按条身被头尾端帽遮住的那一段按端帽裁掉
+    pub hold_partial_cover: bool,
+    /// 「负长度长按」：允许长按条长度为负（头尾互换），画出来是反向的条
+    pub negative_length_hold: bool,
+    /// 长按条粒子的间隔倍率：1.0 = 资源包默认，越小粒子越密
+    pub hold_particle_interval_ratio: f32,
+    /// 判定线长度（屏宽 / 10），默认 6.0
+    pub line_length: f32,
+    /// 背景黑色遮罩的不透明度（0~1），0 = 不压暗
+    pub background_dim: f32,
+    /// 玩家头像：结算界面用的图片路径，留空表示不画
+    pub player_avatar: String,
     pub mods: Mods,
+    /// 自定义判定边界；`mods` 里 `CUSTOM_JUDGE` 打开时使用，`None` 时界面以当前预设初始化
+    pub judge_custom_windows: Option<CustomJudgeWindows>,
     pub mp_enabled: bool,
     pub mp_address: String,
     pub offline_mode: bool,
@@ -174,6 +307,8 @@ pub struct Config {
     pub stutter_speed_interval: f32,
     /// 「卡顿变速」每周期里冻结的比例（0~0.99，默认 0.8）：前 80% 停住，后 20% 按 5 倍速冲过去
     pub stutter_speed_freeze: f32,
+    /// 「谱面倒放」：整张谱面与音乐都从结尾往开头放，按键的落点不变（进度条倒转、分数显示改为扣分）
+    pub reverse: bool,
     pub player_name: String,
     pub player_rks: f32,
     pub res_pack_path: Option<String>,
@@ -192,11 +327,22 @@ pub struct Config {
     pub notecolor: String,
     /// 按键不透明度：乘在按键的 alpha 上，长按条、贴图、文字一起变。1 = 原样，0 = 完全看不见。
     pub note_alpha: f32,
+    /// TAP 不透明度：只压暗 TAP 的贴图，其余键型、判定范围与判定规则都不受影响。1 = 原样。
+    pub tap_alpha: f32,
+    /// HOLD 不透明度：只压暗 HOLD 的头尾与条身（条身还要再乘「长按条透明度」）。1 = 原样。
+    pub hold_alpha: f32,
+    /// FLICK 不透明度：只压暗 FLICK 的贴图。1 = 原样，0 = 完全看不见。
+    pub flick_alpha: f32,
+    /// DRAG 不透明度：只压暗 DRAG 的贴图，其余键型、判定范围与判定规则都不受影响。1 = 原样。
+    pub drag_alpha: f32,
     /// 长按条本体不透明度：只压暗条身，头尾端帽仍按「按键透明度」画。曲线 / 扫线 / 旋转式的
     /// 条身与端帽是同一笔画出来的，那几条路径整条一起变
     pub hold_body_alpha: f32,
     /// 长按条宽度倍率（1 = 皮肤原样）：条身与头尾端帽的横向尺寸一起放大 / 缩小
     pub hold_width_scale: f32,
+    /// 拉伸按键优化：按键被横向拉伸（对象横向缩放大于纵向）时，把贴图拆成固定片与拉伸片
+    /// 分别画，端帽与 FLICK 中间的图标保持原比例。关闭或没有拉伸时整段原样画
+    pub note_split_stretch: bool,
     /// 「Rr」演出：由输入谱面文件名强制开启，不暴露成配置项；排版的这几项调试只在这一模式下生效。
     pub rr_sp: bool,
     /// 「Rr」演出 · 打击特效调试：颜色覆盖（`#RRGGBB`）。留空则用全局的 `hitcolor`，再没有就用资源包里的 AP 色。
@@ -210,17 +356,27 @@ pub struct Config {
     pub hit_fx_scale: f32,
     /// 打击特效不透明度（1 = 原样，0 = 完全看不见）
     pub hit_fx_alpha: f32,
-    /// 打击特效颜色 · TAP（`#RRGGBB`，留空则沿用「打击特效染色」/ 资源包 AP 色）
+    /// 打击特效不透明度 · TAP：只压暗 TAP 的打击特效，其余键型不变（1 = 原样）
+    pub hit_fx_alpha_tap: f32,
+    /// 打击特效不透明度 · Drag（1 = 原样）
+    pub hit_fx_alpha_drag: f32,
+    /// 打击特效不透明度 · Hold（头、尾与持续粒子同一条透明度）
+    pub hit_fx_alpha_hold: f32,
+    /// 打击特效不透明度 · Flick
+    pub hit_fx_alpha_flick: f32,
+    /// 打击特效染色 · TAP（`#RRGGBB`，留空则沿用「打击特效染色」/ 资源包 AP 色）
     pub hit_fx_color_tap: String,
-    /// 打击特效颜色 · Drag（留空则沿用「打击特效染色」/ 资源包 AP 色）
+    /// 打击特效染色 · Drag（留空则沿用「打击特效染色」/ 资源包 AP 色）
     pub hit_fx_color_drag: String,
-    /// 打击特效颜色 · Hold（头、尾与持续粒子同色）
+    /// 打击特效染色 · Hold（头、尾与持续粒子同色）
     pub hit_fx_color_hold: String,
-    /// 打击特效颜色 · Flick
+    /// 打击特效染色 · Flick
     pub hit_fx_color_flick: String,
     pub linecolor: String,
     pub roman: bool,
     pub chinese: bool,
+    /// 按键描边：默认皮肤使用描边版还是官方原版皮肤
+    pub note_outline: bool,
     pub combo: String,
     pub lvl: f32,
     pub difficulty: String,
@@ -283,9 +439,17 @@ pub struct Config {
     pub render_ui_score: bool,
     pub render_ui_combo: bool,
     pub render_ui_bar: bool,
-    /// 「Milthm 界面」：游玩界面换成 Milthm 的布局与字体（分数 / 连击 / 曲名 / 难度 / 准确率 /
-    /// 暂停键 / 顶部进度条）。只换界面，按键皮肤与判定线不受影响。
+    /// 「Milthm 界面」：游玩界面换成 Milthm 的外观（HUD 布局与字体、圆形按键、判定线柔光、
+    /// 背景压暗糊化、噪声命中圈与散射粒子）。贴图与字体取自附带包 `appendant.milthm`。
     pub render_ui_milthm: bool,
+    /// 「Milthm 界面」的打击特效大小倍率：命中圈直径与散射细条粗细一起乘，1 = 参考工程原大小。
+    pub milthm_hit_fx_scale: f32,
+    /// 「Milthm 界面」的粒子散射范围倍率：细条飞出的距离与下沉量一起乘，1 = 参考工程原距离。
+    pub milthm_hit_fx_range: f32,
+    /// 「Milthm 界面」的长条特效间隔（秒）：按住期间每隔这么久补一次散射粒子。
+    pub milthm_hold_fx_interval: f32,
+    /// 「Milthm 界面」的散射粒子大小倍率：在「打击特效大小」之外再乘一次细条粗细，只影响细条。
+    pub milthm_scatter_size: f32,
     /// 「颠倒界面」的谱面开关：谱面相对屏幕的水平中线（中心 X 轴）镜像。
     ///
     /// 靠 `Chart::render` 的模型矩阵把 y 比例取反实现（与 `flip_x` 的 x 比例取反对称），
@@ -583,6 +747,11 @@ pub struct Config {
     pub message_particle_opacity: f32,
     pub render_bg: bool,
     pub render_bg_dim: bool,
+    /// 「透明背景」：不铺谱面背景（图 / 纯色都跳过），整帧清成透明黑，
+    /// 渲染目标带 alpha 通道，用于导出透明 PNG 序列或单帧。
+    pub transparent_bg: bool,
+    /// 「鬼影效果」：每帧不清外层目标，旧帧残影一直累积；不画背景。
+    pub ghost_effect: bool,
     /// 「纯色背景」：`Some(rgb)`（0~1）时不画谱面背景贴图，整屏直接铺这一个颜色；
     /// `None`（默认）= 照旧画背景图。由渲染页「界面」里的「纯色背景」填，留空即关。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -646,14 +815,14 @@ pub struct Config {
     ///（整条按住期间都算「还没判完」，洞一直留着），其它音符取 `time`。设成 0 即
     ///「判定完立刻盖回去」。
     pub block_area_force_delay: f32,
-    /// 「反向强制定位」：把强制定位的那圈矩形**本身当作噪域画出来**，其余地方不再铺噪域
-    ///（默认关闭）。只在 `block_area_force_position` 打开时有意义：此时不再生成那块全屏
-    /// 合成噪域，屏幕上只有每个按键周围的长方形是噪域 —— 与「除了按键，哪里都是噪域」
+    /// 「反向强制定位」：把强制定位的那圈矩形**本身当作噪域画出来**（矩形里也挡触摸），其余
+    /// 地方不再铺噪域（默认关闭）。只在 `block_area_force_position` 打开时有意义：此时不再生成
+    /// 那块全屏合成噪域，屏幕上只有每个按键周围的长方形是噪域 —— 与「除了按键，哪里都是噪域」
     /// 正好相反。矩形上不印噪域编号。
     pub block_area_force_invert: bool,
     /// 「保留原噪域」：强制定位不再**丢掉**谱面自带的 `blockAreaList`，而是把它与全屏那块
     /// 合成噪域**叠在一起画**（原版噪域排在合成块之后 ⇒ 画在它上层，编号/贴图/简化文字都
-    /// 照旧）—— 默认关闭，即原来的行为「整层换成合成全屏噪域」。
+    /// 照旧）—— 默认关闭，即原来的行为「整层换成合成全屏噪域」。判定也保留它：原谱方块照样挡。
     ///
     /// 只在 `block_area_force_position` 打开时有意义。与「反向强制定位」同时打开时，谱面
     /// 自带的噪域照常保留，按键周围那圈矩形也照常是噪域。早退判据不受影响：开着强制定位
@@ -674,69 +843,6 @@ pub struct Config {
     /// 程序目录下的 `appendant/`；缺包时这个选项不生效。
     /// 默认关闭。
     pub block_area_lava: bool,
-
-    // ---- 「屏幕进水」（高级 → 更多）----
-    /// 「屏幕进水」总开关（高级 → 更多）：整屏盖一层 Minecraft 水的贴图（在噪域图层之后、压在判定线/音符/UI 之上），并启用「按键血量」系统。默认关闭。
-    pub water_screen: bool,
-    /// 水层的不透明度（0~1）。默认 0.5。
-    pub water_opacity: f32,
-    /// 水贴图向下流动的速度，单位「屏幕高 / 秒」；0 表示静止。默认 0.15。
-    pub water_flow_speed: f32,
-    /// 水贴图每格的尺寸：一格高 = 屏幕高 / 这个值（贴图是方形，格宽同格高）。默认 16.（1/16 屏高）。
-    pub water_cell_scale: f32,
-    /// 每个按键的血量（点）。按键只要被画在屏幕里，就会按下面的速度持续掉血，归零即「死亡」。默认 1.。
-    pub water_hp: f32,
-    /// 「入水后多久才溺水」（秒）：按键刚被画进屏幕的这段时间里不扣血，泡够这么久之后才开始按
-    /// `water_damage_interval` 的节奏扣血；离开屏幕（不在水里）会清零重新计时。默认 1.。
-    pub water_drown_delay: f32,
-    /// 每次扣血的血量（点）。默认 1.。
-    pub water_damage: f32,
-    /// 两次扣血之间的间隔（秒）：泡够 `water_drown_delay` 之后每这么多秒扣一次 `water_damage`，
-    /// 同时闪红一次并播一次受伤音效。默认 1.。
-    pub water_damage_interval: f32,
-    /// 按键死亡后「常红 + 倾斜 + 淡出」持续多久（秒），之后彻底消失。默认 0.5。
-    pub water_death_time: f32,
-    /// 按键死亡瞬间喷出的白色粒子数量。默认 8.。
-    pub water_death_particles: f32,
-    /// 按键受伤 / 死亡音效的音量（0~1），音效随机取 `appendant/appendant.water.zip` 里 `hit/` 下的素材
-    /// （缺包则不出声）。默认 0.5。
-    pub water_sfx_volume: f32,
-    /// 受伤 / 死亡音效的并发上限：同一时刻最多同时响几个（夹到 1~512，小数向下取整）。
-    /// 默认 500.（实际上等于不限）。
-    pub water_sfx_max: f32,
-
-    // ---- 「谱面进岩浆」（高级 → 更多）----
-    /// 「谱面进岩浆」总开关（高级 → 更多）：打击按键时在谱面上方留下一小块岩浆并启用按键的灼烧血量。
-    /// 岩浆贴在屏幕顶边往下蔓延，碰到岩浆的按键开始灼烧，血量归零即死亡。默认关闭。
-    pub lava_fall: bool,
-    /// 岩浆的不透明度（0~1）。默认 0.85。
-    pub lava_opacity: f32,
-    /// 岩浆向下蔓延 / 下落的速度，单位「屏幕高 / 秒」。默认 0.12。
-    pub lava_flow_speed: f32,
-    /// 每块岩浆的半宽（屏幕宽的一半是 1）：宽度 = 2 × 这个值。默认 0.12。
-    pub lava_blob_size: f32,
-    /// 每块岩浆的最大长度：屏幕高的几分之几（1 = 整屏高）。长满之后整块开始往下掉。默认 0.35。
-    pub lava_length: f32,
-    /// 每个按键的血量（点）。碰到岩浆后按下面的节奏扣血，归零即「灼烧死亡」。默认 1.。
-    pub lava_hp: f32,
-    /// 「碰到岩浆后多久才开始灼烧」（秒）：碰到岩浆的这段时间里不扣血，烧够这么久之后才开始按
-    /// `lava_damage_interval` 的节奏扣血。**一旦点燃就不会熄灭**，离开岩浆也继续烧。默认 1.。
-    pub lava_burn_delay: f32,
-    /// 每次扣血的血量（点）。默认 1.。
-    pub lava_damage: f32,
-    /// 两次扣血之间的间隔（秒）：烧够 `lava_burn_delay` 之后每这么多秒扣一次 `lava_damage`，
-    /// 同时闪红一次并播一次灼烧 + 受击音效。默认 1.。
-    pub lava_damage_interval: f32,
-    /// 按键死亡后「常红 + 倾斜 + 淡出」持续多久（秒），之后彻底消失。默认 0.5。
-    pub lava_death_time: f32,
-    /// 按键死亡瞬间喷出的粒子数量。默认 8.。
-    pub lava_death_particles: f32,
-    /// 灼烧 / 受击音效的音量（0~1），音效取 `appendant/appendant.lavafall.zip` 里 `hit/` 下的素材
-    /// （缺包则不出声）。默认 0.5。
-    pub lava_sfx_volume: f32,
-    /// 灼烧 / 受击音效的并发上限：同一时刻最多同时响几个（夹到 1~512，小数向下取整）。
-    /// 默认 500.（实际上等于不限）。
-    pub lava_sfx_max: f32,
 
     /// 「噪域颜色」：简化噪域的填充颜色 rgb（0~1），默认 `#E61A1A`（红）；
     /// `enable` **之前**用它的淡色（向白色混 60%），减算块两种颜色都取反
@@ -881,6 +987,9 @@ pub struct Config {
     /// （官方 `judge_range.glsl` 的语义 `alpha *= 1 - 噪域覆盖度`）；关闭时判定范围照常
     /// 叠在噪域之上。噪域本身没开时本项无效果。
     pub judge_range_noise_occlusion: bool,
+    /// 记住每张谱面的速度：开启后进入谱面时套用上次游玩该谱面时的速度，
+    /// 游戏内调速结束时会写回该谱面。关闭时永远用「谱面速度」的全局值。
+    pub remember_chart_speed: bool,
     /// 「拖影效果」：只保留最近几帧的残影。
     ///
     /// 谱面与界面画在一张专用累积缓冲上：每帧先把上一帧整屏铺回来，再整体压暗一点
@@ -898,15 +1007,20 @@ pub struct Config {
     /// 「纯配置谱面 · 竖判定线」：判定时刻的角度接近竖直的按键分到屏幕左右两条竖判定线上，
     /// 横判定线只留横向的按键（见 `core::pure_config`）。默认打开。
     pub pure_config_chart_side_lines: bool,
+    /// 「Rizline · Phi 样式」：Rizline 谱面的按键换成 Phigros 的 TAP / HOLD / DRAG 材质，
+    /// 界面（连击、分数、曲名）也换成 DPS 自己的。判定线、轨道、演出与镜头缩放照谱面原样
+    /// （见 `crate::rizline`）。关闭时按键是 Rizline 的圆形材质、也不画 DPS 的 HUD。默认关闭。
+    pub rizline_phi_style: bool,
     /// 「纯配置谱面」竖判定线距**最近那条屏幕竖边**的距离：`0.5` 是屏幕正中、`0.1` 是离边一成。
     pub pure_config_chart_side_x: f32,
     /// 「纯配置谱面」竖直判定的角度阈值：判定时刻的角度与水平方向相差多少度以内仍算横向按键。
     /// 默认 45，也就是 -45~45 与 135~225 留在横判定线上。
     pub pure_config_chart_angle: f32,
     /// 「纯配置谱面 · 按键噪域」：判定时刻落在谱面噪域里的按键，渲染时在它周围长出一块噪域矩形
-    /// （与「反向强制定位」同一个观感，但只画在被盖住的按键上）。默认打开。
+    /// （与「反向强制定位」同一个观感，但只画在被盖住的按键上），判定时这块矩形也挡触摸。
+    /// 默认打开。
     pub pure_config_chart_noise: bool,
-    /// 「纯配置谱面 · 按键噪域」矩形高度：全高 = 该值 × 屏幕高度（默认 0.2 ⇒ 20% 屏高）。
+    /// 「纯配置谱面 · 按键噪域」矩形高度：全高 = 该值 × 屏幕高度（默认 0.1 ⇒ 10% 屏高）。
     /// 与「强制定位」那一组分开，是因为这一层只画在被噪域盖住的按键上，大小常要另调。
     pub pure_config_chart_noise_height: f32,
     /// 「纯配置谱面 · 按键噪域」矩形宽度：半宽 = 该值 × 屏幕高度 / 10（与判定范围同一套基准）。
@@ -944,11 +1058,14 @@ pub struct Config {
     pub rotary_chart_offset: f32,
     /// 「旋转式谱面」的长按条身是否贴着圆周画成弧：关掉时是一条朝圆心方向伸出的直条。
     pub rotary_chart_arc: bool,
-    /// 「扫线式谱面」：按键留在自己原来的横坐标上，一条横贯屏幕的判定线沿纵向来回扫过它们 ——
-    /// 判定线扫到某颗按键的纵坐标时正好是它的判定时刻（见 `core::sweep`）。按键皮肤也跟着扫向走：
-    /// 往上扫的那一趟用单押版、掉头往下扫的那一趟用多押版。与其它谱面修改互斥，
+    /// 「扫线式谱面」：一条横贯屏幕的判定线沿纵向来回扫过按键 —— 判定线扫到某颗按键的纵坐标时正好是
+    /// 它的判定时刻；按键的横坐标取判定那一刻它落在屏幕上的位置（见 `core::sweep`）。与其它谱面修改互斥，
     /// 谱面文件不受影响，默认关闭。
     pub sweep_chart: bool,
+    /// 「扫线式谱面 · 双押提示方向」：按键皮肤是否跟着扫向走（往上扫的那一趟用单押版、掉头往下扫的
+    /// 那一趟用多押版，等于把「多押版皮肤」当扫向提示用）。关掉后与普通谱面一样，只看
+    /// `render_double_hint` 与按键自己的 `multiple_hint`。默认开启，保持开启前的样子。
+    pub sweep_chart_hint_direction: bool,
     /// 「扫线式谱面」扫动速度（屏幕高度/秒）：越大扫得越快、屏幕上同时看到的按键越少；
     /// `0` 等于判定线不动（所有按键都堆在起点上）。
     pub sweep_chart_speed: f32,
@@ -1040,7 +1157,21 @@ pub struct Config {
 
     pub max_particles: usize,
 
-    pub fade: f32,
+    /// 「上隐窗口」：判定前超过这么多**秒**的按键不画（`0` = 这一侧不裁剪）。
+    ///
+    /// 距离算在判定线的「来向一侧」：`above == false` 的判定线与它的按键会整体翻转，
+    /// 所以同一个窗口对上下两侧的判定线含义一致。透明度只看「还差多少秒判定」：按键在
+    /// 窗口边缘自己淡入淡出，与它离判定线多远、判定线在屏幕上哪个位置都无关；判定线在动、
+    /// 流速在变，淡化的时刻也不变。边界往里 20% 是渐隐带；长按条身跨过边界时按流速把秒
+    /// 换成局部纵坐标再截断。
+    pub fade_above: f32,
+    /// 「下隐窗口」：判定前不到这么多**秒**的按键不画（单位同 [`Config::fade_above`]；
+    /// `0` = 这一侧不裁剪）。判定之后算作比 0 秒还近，所以同样会被裁掉。
+    ///
+    /// 下隐裁的是「靠近判定线与越过判定线」的那一半，所以它和 `fade_above` 一起构成一条
+    /// 只在这个时间区间里可见的窗口；长按的条身跨过任一侧边界时只画剩下的那一段。
+    /// 边界往外 25% 是渐隐带（`0.8` 这个比例沿用旧版单值上/下隐的算法，见 `core::note::FadeWindow`）。
+    pub fade_below: f32,
     pub alpha_tint: bool, // note.alpha <=0.5 blue, note.alpha >0.5 red
 
     pub rotation_mode: bool,
@@ -1096,15 +1227,21 @@ impl Default for Config {
             effect_chart_input: false,
             all_good: false,
             all_bad: false,
-            touch_sim: false,
-            touch_sim_width: 0.12,
             double_click_to_pause: true,
             fxaa: false,
             interactive: true,
             mods: Mods::default(),
+            judge_custom_windows: None,
             mp_address: "mp2.phira.cn:12345".to_owned(),
             mp_enabled: false,
             note_scale: 1.0,
+            note_uniform_scale: false,
+            hold_partial_cover: false,
+            negative_length_hold: false,
+            hold_particle_interval_ratio: 1.0,
+            line_length: 6.0,
+            background_dim: 0.1,
+            player_avatar: String::new(),
             offline_mode: false,
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             fullscreen_mode: false,
@@ -1122,6 +1259,7 @@ impl Default for Config {
             stutter_speed: false,
             stutter_speed_interval: 0.2,
             stutter_speed_freeze: 0.8,
+            reverse: false,
             player_name: "Guest".to_string(),
             player_rks: 15.,
             res_pack_path: None,
@@ -1137,8 +1275,13 @@ impl Default for Config {
             watermark: "".to_string(),
             notecolor: "".to_string(),
             note_alpha: 1.0,
+            tap_alpha: 1.0,
+            hold_alpha: 1.0,
+            flick_alpha: 1.0,
+            drag_alpha: 1.0,
             hold_body_alpha: 1.0,
             hold_width_scale: 1.0,
+            note_split_stretch: true,
             rr_sp: false,
             rr_hit_fx_color: a.rr.hit_fx_color.clone(),
             rr_hit_fx_scale: a.rr.hit_fx_scale,
@@ -1146,6 +1289,10 @@ impl Default for Config {
             hitcolor: "".to_string(),
             hit_fx_scale: 1.0,
             hit_fx_alpha: 1.0,
+            hit_fx_alpha_tap: 1.0,
+            hit_fx_alpha_drag: 1.0,
+            hit_fx_alpha_hold: 1.0,
+            hit_fx_alpha_flick: 1.0,
             hit_fx_color_tap: "".to_string(),
             hit_fx_color_drag: "".to_string(),
             hit_fx_color_hold: "".to_string(),
@@ -1153,7 +1300,8 @@ impl Default for Config {
             linecolor: "".to_string(),
             roman: false,
             chinese: false,
-            combo: "RECALL".to_string(),
+            note_outline: false,
+            combo: "COMBO".to_string(),
             lvl: 1.,
             difficulty: "".to_string(),
             diff: "".to_string(),
@@ -1184,6 +1332,10 @@ impl Default for Config {
             render_ui_combo: true,
             render_ui_bar: true,
             render_ui_milthm: false,
+            milthm_hit_fx_scale: 0.7,
+            milthm_hit_fx_range: 0.5,
+            milthm_hold_fx_interval: 0.04,
+            milthm_scatter_size: 1.4,
             flip_chart: false,
             flip_ui: false,
             mirror_angle: 0.,
@@ -1322,6 +1474,8 @@ impl Default for Config {
             message_particle_opacity: a.message.particle_opacity,
             render_bg: true,
             render_bg_dim: true,
+            transparent_bg: false,
+            ghost_effect: false,
             solid_bg: None,
             render_block_area: true,
             block_area_hover: true,
@@ -1340,31 +1494,6 @@ impl Default for Config {
             block_area_force_invert: false,
             block_area_force_keep_noise: false,
             block_area_lava: false,
-            water_screen: false,
-            water_opacity: 0.5,
-            water_flow_speed: 0.15,
-            water_cell_scale: 16.,
-            water_hp: 1.,
-            water_drown_delay: 1.,
-            water_damage: 1.,
-            water_damage_interval: 1.,
-            water_death_time: 0.5,
-            water_death_particles: 8.,
-            water_sfx_volume: 0.5,
-            water_sfx_max: 500.,
-            lava_fall: false,
-            lava_opacity: 0.85,
-            lava_flow_speed: 0.12,
-            lava_blob_size: 0.12,
-            lava_length: 0.35,
-            lava_hp: 1.,
-            lava_burn_delay: 1.,
-            lava_damage: 1.,
-            lava_damage_interval: 1.,
-            lava_death_time: 0.5,
-            lava_death_particles: 8.,
-            lava_sfx_volume: 0.5,
-            lava_sfx_max: 500.,
             block_area_color: hex_color("#E61A1A"),
             block_area_normal_color: hex_color("#E61A1A"),
             block_area_alpha: 0.25,
@@ -1412,12 +1541,14 @@ impl Default for Config {
             judge_range_alpha: 0.1,
             judge_range_color: [1., 1., 1.],
             judge_range_noise_occlusion: true,
+            remember_chart_speed: false,
             preserve_framebuffer: false,
             render_extra: true,
             pure_config_chart: false,
             pure_config_chart_line_y: 0.1,
             pure_config_chart_speed: 2.8,
             pure_config_chart_side_lines: true,
+            rizline_phi_style: false,
             pure_config_chart_side_x: 0.05,
             pure_config_chart_angle: 45.,
             pure_config_chart_noise: true,
@@ -1439,6 +1570,7 @@ impl Default for Config {
             rotary_chart_offset: 0.06,
             rotary_chart_arc: true,
             sweep_chart: false,
+            sweep_chart_hint_direction: true,
             sweep_chart_speed: 0.55,
             sweep_chart_safe: 0.28,
             sweep_chart_window: 0.4,
@@ -1476,7 +1608,8 @@ impl Default for Config {
 
             max_particles: 5000,
 
-            fade: 0.,
+            fade_above: 0.,
+            fade_below: 0.,
             alpha_tint: false,
 
             rotation_mode: false,
@@ -1518,10 +1651,29 @@ impl Config {
         self.has_mod(Mods::FULL_SCREEN_JUDGE)
     }
 
-    /// 「落点宽度」覆盖值：`None` = 跟随判定范围（按按键宽度算），`Some` = 用这个固定的半宽。
+    /// 扫键允许：按住的手指向侧面滑过 TAP / HOLD 的判定范围时也触发判定。
     #[inline]
-    pub fn touch_sim_half(&self) -> Option<f64> {
-        (self.touch_sim && self.touch_sim_width > 0.).then(|| self.touch_sim_width as f64)
+    pub fn sweep_judge(&self) -> bool {
+        self.has_mod(Mods::SWEEP_JUDGE)
+    }
+
+    /// 严判（课题模式）：时间范围收成 `0.04 / 0.09 / 0.14` 再加半个帧时间。
+    #[inline]
+    pub fn strict_judge(&self) -> bool {
+        self.has_mod(Mods::STRICT_JUDGE)
+    }
+
+    #[inline]
+    pub fn custom_judge(&self) -> bool {
+        self.has_mod(Mods::CUSTOM_JUDGE)
+    }
+
+    /// 当前实际生效的自定义边界（非法值会被修正成合法值）。
+    #[inline]
+    pub fn custom_judge_windows(&self) -> CustomJudgeWindows {
+        self.judge_custom_windows
+            .unwrap_or_default()
+            .sanitized()
     }
 
     /// 渲染分辨率倍率：低分辨率模式固定 0.5，否则取 `render_scale`（0.25~1.0，1 = 原样）。

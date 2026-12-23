@@ -12,6 +12,9 @@ export interface ChartInfo {
   illustrator: string;
 
   chart: string;
+  /** 引擎判定的谱面格式（`rpe` / `pec` / `pgr` / `pbc` / `rizline`），由后端读谱面内容得出。
+   *  界面靠它决定显示哪套谱面配置；查询串带来的旧 info 可能没有这个字段。 */
+  format?: string | null;
   music: string;
   illustration: string;
   unlockVideo: string;
@@ -77,8 +80,11 @@ export type TaskStatus =
       output: string;
     };
 
+export type TaskKind = 'render' | 'frames';
+
 export interface Task {
   id: number;
+  kind: TaskKind;
   name: string;
   output: string;
   path: string;
@@ -102,7 +108,8 @@ export interface Task {
  *    （输入框 `class="mx-2"`，勾选用 `TipCheck` 或 `<v-checkbox>`，并放进该区块的勾选行）。
  * 3. 若它是某个开关的下级，控件加 `:disabled="..."`，表达式要写**整条上级链**
  *    （例 `!renderBg || !renderBgDim` —— 上级被禁用后它自己的值仍然留着），并在 `ConfigView.vue`
- *    开头那段「高级页: 功能之间的先后关系」注释里登记；上级与下级要联动时照现有的 watch 写法加。
+ *    开头那段「高级页: 功能之间的先后关系」注释里登记；上级与下级要联动时写进 `config/couplings.ts`
+ *    的 `applyCouplings()`，界面值不改、只在发渲染请求时换算。
  * 4. i18n：界面只有简体中文，标签键加在 `src/locales/zh-CN/config.json`（漏了会显示字面量 key）；
  *    提示键照邻居的写法（有的叫 `-tip`、有的叫 `-tips`）。
  * 5. 后端步骤见 `src-tauri/src/render.rs` 里 `RenderConfig` 结构体上方的注释（字段 / `to_config()` /
@@ -152,11 +159,6 @@ export interface RenderConfig {
   effectChartInput: boolean;
   allGood: boolean;
   allBad: boolean;
-  /** 「落点模拟」：AUTOPLAY 下长条按下时把落点钉在按键当时的中心，之后判定照着这个固定落点
-   *  模拟真实手感（落点移出判定范围并持续一小会儿就会断连），不再是无条件 Perfect。 */
-  touchSim: boolean;
-  /** 「落点宽度」：落点的半径（谱面坐标，画成半透明蓝色球）。0 = 跟随判定范围。 */
-  touchSimWidth: number;
   fps: number;
   hardwareAccel: boolean;
   /** 高性能模式：勾选后渲染时尽量把工作交给 GPU（高能显卡偏好 + 帧读回翻转省掉 ffmpeg 的 CPU vflip）。
@@ -176,12 +178,24 @@ export interface RenderConfig {
   challengeColor: string;
   challengeRank: number;
   noteScale: number;
+  /** 默认皮肤使用描边版按键，关闭后改用原版 */
+  noteOutline: boolean;
   /** 按键不透明度：乘在按键的 alpha 上，长按条、贴图、文字一起变。1 = 原样，0 = 完全看不见 */
   noteAlpha: number;
+  /** TAP 不透明度：只压暗 TAP 的贴图，其余键型、判定范围与判定规则都不受影响。1 = 原样，0 = 完全看不见 */
+  tapAlpha: number;
+  /** HOLD 不透明度：只压暗 HOLD 的头尾与条身（条身还要再乘长按条透明度）。1 = 原样，0 = 完全看不见 */
+  holdAlpha: number;
+  /** FLICK 不透明度：只压暗 FLICK 的贴图。1 = 原样，0 = 完全看不见 */
+  flickAlpha: number;
+  /** DRAG 不透明度：只压暗 DRAG 的贴图，其余键型、判定范围与判定规则都不受影响。1 = 原样，0 = 完全看不见 */
+  dragAlpha: number;
   /** 长按条本体不透明度：只压暗条身，头尾端帽保持原样；曲线 / 扫线 / 旋转式长条整条一起变。1 = 原样，0 = 完全看不见 */
   holdBodyAlpha: number;
   /** 长按条宽度倍率：整条（条身、头尾与噪域方块）一起加宽。1 = 原样 */
   holdWidthScale: number;
+  /** 按键分片抗拉伸：只在按键被横向拉伸时生效，端帽与 FLICK 图标保持原比例；长按条宽度不算拉伸 */
+  noteSplitStretch: boolean;
   particle: boolean;
   particleSquare: boolean;
   /** 打击特效随机反转：按概率把打击特效贴图做中心对称翻转（同时左右 + 上下，等价于把贴图转 180°）；只作用于 Tap / Drag / Flick，Hold 不翻 */
@@ -192,15 +206,23 @@ export interface RenderConfig {
   hitFxFollowRotation: boolean;
   /** 打击特效大小倍率：叠在资源包与「Rr」的值之上。1 = 原样 */
   hitFxScale: number;
-  /** 打击特效不透明度：乘在打击特效颜色的 alpha 上。1 = 原样，0 = 完全看不见 */
+  /** 打击特效不透明度：乘在打击特效染色的 alpha 上。1 = 原样，0 = 完全看不见 */
   hitFxAlpha: number;
-  /** 打击特效颜色 · TAP（#RRGGBB，留空 = 跟随资源包 / 「打击特效染色」） */
+  /** 打击特效不透明度 · TAP：只压暗 TAP 的打击特效。1 = 原样，0 = 完全看不见 */
+  hitFxAlphaTap: number;
+  /** 打击特效不透明度 · DRAG。1 = 原样 */
+  hitFxAlphaDrag: number;
+  /** 打击特效不透明度 · HOLD（头、尾与持续粒子同一条透明度） */
+  hitFxAlphaHold: number;
+  /** 打击特效不透明度 · FLICK */
+  hitFxAlphaFlick: number;
+  /** 打击特效染色 · TAP（#RRGGBB，留空 = 跟随资源包 / 「打击特效染色」） */
   hitFxColorTap: string;
-  /** 打击特效颜色 · DRAG（留空 = 跟随资源包 / 「打击特效染色」） */
+  /** 打击特效染色 · DRAG（留空 = 跟随资源包 / 「打击特效染色」） */
   hitFxColorDrag: string;
-  /** 打击特效颜色 · HOLD（留空 = 跟随资源包 / 「打击特效染色」） */
+  /** 打击特效染色 · HOLD（留空 = 跟随资源包 / 「打击特效染色」） */
   hitFxColorHold: string;
-  /** 打击特效颜色 · FLICK（留空 = 跟随资源包 / 「打击特效染色」） */
+  /** 打击特效染色 · FLICK（留空 = 跟随资源包 / 「打击特效染色」） */
   hitFxColorFlick: string;
   /** 正弦轨迹：按键整体一直上下跳动（纯视觉，不影响判定），轨迹是正弦 A · sin(ω t + φ) */
   noteBounce: boolean;
@@ -218,9 +240,11 @@ export interface RenderConfig {
   stutterSpeedInterval: number;
   /** 卡顿变速每周期里冻结的比例（0~0.99）：前 80% 停住，后 20% 冲刺 */
   stutterSpeedFreeze: number;
+  /** 谱面倒放：整张谱面与音乐都从结尾往开头放，按键的落点不变（进度条倒转、分数改为扣分） */
+  reverse: boolean;
   playerAvatar: string | null;
   playerName: string;
-  playerRks: number;
+  playerRks: number | null;
   sampleCount: number;
   fxaa: boolean;
   resPackPath: string | null;
@@ -281,8 +305,16 @@ export interface RenderConfig {
   renderUiScore: boolean;
   renderUiCombo: boolean;
   renderUiBar: boolean;
-  /** Milthm 界面：只替换游玩界面的 HUD（分数 / 连击 / 曲名 / 难度 / 准确率 / 暂停键 / 顶部细条）。 */
+  /** Milthm UI：游玩界面换成 Milthm 的外观（HUD、圆形按键、判定线柔光、背景压暗、噪声命中特效）。 */
   renderUiMilthm: boolean;
+  /** Milthm UI的打击特效大小倍率：命中圈直径与散射细条粗细一起乘，1 = 参考工程原大小。 */
+  milthmHitFxScale: number;
+  /** Milthm UI的粒子散射范围倍率：细条飞出的距离与下沉量一起乘，1 = 参考工程原距离。 */
+  milthmHitFxRange: number;
+  /** Milthm UI的长条特效间隔（秒）：按住期间每隔这么久放一次散射粒子，参考工程是 0.01。 */
+  milthmHoldFxInterval: number;
+  /** Milthm UI的散射粒子大小倍率：在「打击特效大小」之外再乘一次细条粗细，只影响细条。 */
+  milthmScatterSize: number;
   /** 颠倒界面 · 谱面：谱面相对屏幕的水平中线镜像（判定线、按键、噪域、打击特效一起）。 */
   flipChart: boolean;
   /** 颠倒界面 · 界面：分数 / 连击 / 曲名 / 难度等界面元素原地转 180°（位置不变）。 */
@@ -565,6 +597,8 @@ export interface RenderConfig {
   forceAspectRatio: boolean;
   /** 折叠式入场：按键的入场动画改成折叠式 */
   foldAnimation: boolean;
+  /** 透明背景：不画背景图与底色，帧序列 / 单帧 PNG 保留透明通道 */
+  transparentBg: boolean;
   /** 画面宽高比（= 宽 ÷ 高，默认 16:9 ≈ 1.7777778） */
   aspectRatio: number;
   /** 音符统一缩放 */
@@ -600,45 +634,6 @@ export interface RenderConfig {
   /** 噪域复用：把几何与动画形状相同的噪域条目认成同一个噪域的多次出现，编号共享 */
   blockAreaReuse: boolean;
   blockAreaLava: boolean;
-  waterScreen: boolean;
-  waterOpacity: number;
-  waterFlowSpeed: number;
-  waterCellScale: number;
-  waterHp: number;
-  waterDrownDelay: number;
-  waterDamage: number;
-  waterDamageInterval: number;
-  waterDeathTime: number;
-  waterDeathParticles: number;
-  waterSfxVolume: number;
-  /** 受伤 / 死亡音效的并发上限（1~8） */
-  waterSfxMax: number;
-  /** 谱面进岩浆：打击按键后从屏幕上缘垂下岩浆块，碰到就点燃按键、持续扣血 */
-  lavaFall: boolean;
-  /** 岩浆的不透明度（0~1） */
-  lavaOpacity: number;
-  /** 岩浆往下蔓延的速度（屏幕高 / 秒） */
-  lavaFlowSpeed: number;
-  /** 一块岩浆的半宽（屏幕宽的一半 = 1） */
-  lavaBlobSize: number;
-  /** 一块岩浆最长能垂多长（屏幕高的几分之几） */
-  lavaLength: number;
-  /** 按键的血量：被点燃后要扣掉这么多血才烧死 */
-  lavaHp: number;
-  /** 灼烧延迟（秒）：碰到岩浆后先烧这么久才开始扣血 */
-  lavaBurnDelay: number;
-  /** 每次扣血扣多少 */
-  lavaDamage: number;
-  /** 扣血间隔（秒） */
-  lavaDamageInterval: number;
-  /** 烧死动画时长（秒） */
-  lavaDeathTime: number;
-  /** 烧死时散落的粒子数 */
-  lavaDeathParticles: number;
-  /** 灼烧 / 受击音效的音量（0~1） */
-  lavaSfxVolume: number;
-  /** 灼烧 / 受击音效的并发上限（1~8） */
-  lavaSfxMax: number;
   /** 强制定位：忽略谱面自带的噪域，整屏铺一块噪域，并在每个按键周围挖掉一个矩形 */
   blockAreaForcePosition: boolean;
   /** 强制定位：按键矩形的高度 = 该值 × 屏幕高度（默认 0.2 = 20% 屏高） */
@@ -733,6 +728,8 @@ export interface RenderConfig {
   /** 判定范围与噪域重合的部分是否让给噪域（官方行为 = 开） */
   judgeRangeNoiseOcclusion: boolean;
   preserveFramebuffer: boolean;
+  /** 「鬼影效果」：每帧不清外层目标，旧帧画面一直累积；不画背景 */
+  ghostEffect: boolean;
   renderExtra: boolean;
   /** 「纯配置谱面」：解析完谱面后把判定线拍平，只留下按键在屏幕上的横向位置（谱面文件不受影响） */
   pureConfigChart: boolean;
@@ -758,6 +755,8 @@ export interface RenderConfig {
   pureConfigChartNoiseDelay: number;
   /** 「定轨谱面」：把所有判定线拍平成一条横向基准线，按键按判定时刻吸附到固定轨道（谱面文件不受影响） */
   fixedLaneChart: boolean;
+  /** 「Rizline · Phi 样式」：固定开启；Rizline 谱面统一使用 Phigros 的按键材质与界面 */
+  rizlinePhiStyle: boolean;
   /** 「定轨谱面」相邻轨道间隔：屏宽的几成，0.14 = 屏宽 14% */
   fixedLaneGap: number;
   /** 「定轨谱面」按键流速：越大落得越快 */
@@ -794,6 +793,8 @@ export interface RenderConfig {
   sweepChartFade: number;
   /** 「扫线式谱面」未轮到这一趟的按键（提前露出、属于另一个扫向）的不透明度（0.5 = 半透明） */
   sweepChartEarlyAlpha: number;
+  /** 「扫线式谱面」按键皮肤是否跟着扫向提示：开启时往下扫的那一趟用多押皮肤（默认），关闭后与普通谱面一样只看多押提示 */
+  sweepChartHintDirection: boolean;
   /** 「谱面修改 · 按键替换」：按下面四组映射把按键换成另一种键型，四种源键型各自独立（谱面文件不受影响） */
   chartModReplace: boolean;
   /** 按键替换：`TAP` 换成哪种键型（tap / drag / hold / flick，换成它自己等于不动） */
@@ -864,7 +865,13 @@ export interface RenderConfig {
   playStartTime: number;
   playEndTime: number | null;
 
-  fade: number;
+  /** 「上隐窗口」：判定前超过这么多秒的按键不画，`0` = 这一侧不裁剪 */
+  fadeAbove: number;
+  /** 「下隐窗口」：判定前不到这么多秒（判定后也算）的按键不画，`0` = 这一侧不裁剪 */
+  fadeBelow: number;
+  /** 旧版单值「上隐 / 下隐」（正 = 上隐、负 = 下隐）；只用于读旧预设并换算，界面不再展示。
+   *  旧值按半屏距离存的，换算成秒时会照原数值搬过去，观感以默认流速为准。 */
+  fade?: number | null;
   alphaTint: boolean;
 }
 
@@ -913,7 +920,7 @@ export interface AppConfig {
   /** 是否把预览帧率（每秒一行 AVG / NOW / MIN）打到控制台。默认关闭。 */
   printPreviewStats: boolean;
   showDetailedLog: boolean;
-  /** 是否在渲染页显示「游玩」按钮（默认关闭）。 */
+  /** 是否在渲染页显示「游玩」与「逐帧导出」按钮（默认关闭）。 */
   enablePlayButton: boolean;
   /** 预览 / 试玩 / 调整偏移的窗口是否全屏（默认关闭）。 */
   previewFullscreen: boolean;
@@ -965,6 +972,9 @@ export interface RenderChart {
   id: number;
   path: string;
   isSelect: boolean;
+  /** 勾选顺序：后勾的序号更大，取消勾选时清掉。谱面融合拿它认出「最后勾的那张」当基谱，
+   *  光看列表顺序认不出来（列表还会被排序 / 筛选挪动）。 */
+  selectSeq?: number;
   chartInfo: ChartInfo;
 
   taskId: number | null;

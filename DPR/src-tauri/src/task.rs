@@ -1,6 +1,7 @@
 use crate::{
     cmd_hidden,
-    common::{get_output_dir, get_tasks_file, remove_file_retry, strip_default_json},
+    common::{get_output_dir, get_tasks_file, remove_dir_retry, remove_file_retry, strip_default_json},
+    diagnose,
     ipc::IPCEvent,
     render::{RenderConfig, RenderParams},
     ASSET_PATH,
@@ -8,7 +9,10 @@ use crate::{
 use anyhow::{Context, Result};
 use chrono::Local;
 use humantime::format_duration;
-use dps::{fs, info::ChartInfo};
+use dps::{
+    fs,
+    info::{ChartFormat, ChartInfo},
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -30,6 +34,12 @@ use tokio::{
     time::sleep,
 };
 use tracing::{error, info};
+
+/// 是否有渲染子进程正在跑。
+///
+/// 关窗口的 `CloseRequested` 是同步回调，拿不到任务列表的异步锁，所以单独记一个原子量：
+/// 启动子进程前置 true、结束后置 false。为 true 时主窗口不直接退，先让前端弹确认。
+pub static RENDER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "snake_case", tag = "type")]
@@ -60,6 +70,15 @@ pub enum TaskStatus {
     },
 }
 
+/// 任务类型：普通成片渲染，或逐帧导出（PNG 序列 + 音频目录）。
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    #[default]
+    Render,
+    Frames,
+}
+
 /// 落盘用的任务快照，见 `save_tasks` / `restore_queue`。
 ///
 /// `Task` 本身没法序列化（`Mutex` / `AtomicBool` / `NamedTempFile` 都没实现），
@@ -70,6 +89,8 @@ pub enum TaskStatus {
 #[serde(rename_all = "camelCase")]
 struct SavedTask {
     id: u32,
+    #[serde(default)]
+    kind: TaskKind,
     params: RenderParams,
     output: PathBuf,
     status: SavedStatus,
@@ -231,7 +252,7 @@ pub fn generate_filename(info: &ChartInfo, config: &RenderConfig, source: Option
             "particle_square" => config.particle_square.to_string(),
             "player_avatar" => config.player_avatar.clone().unwrap_or_default(),
             "player_name" => config.player_name.clone(),
-            "player_rks" => config.player_rks.to_string(),
+            "player_rks" => config.player_rks.map(|it| it.to_string()).unwrap_or_default(),
             "sample_count" => config.sample_count.to_string(),
             "fxaa" => config.fxaa.to_string(),
             "res_pack_path" => config.res_pack_path.clone().unwrap_or_default(),
@@ -281,7 +302,8 @@ pub fn generate_filename(info: &ChartInfo, config: &RenderConfig, source: Option
             "play_end_time" => config
                 .play_end_time
                 .map_or_else(String::new, |v| v.to_string()),
-            "fade" => config.fade.to_string(),
+            "fade_above" => config.fade_above.to_string(),
+            "fade_below" => config.fade_below.to_string(),
             "alpha_tint" => config.alpha_tint.to_string(),
             _ => key.to_string(),
         }
@@ -360,6 +382,7 @@ pub fn generate_filename(info: &ChartInfo, config: &RenderConfig, source: Option
 
 pub struct Task {
     id: u32,
+    kind: TaskKind,
     name: String,
     cover: NamedTempFile,
     output: PathBuf,
@@ -371,7 +394,7 @@ pub struct Task {
 }
 
 impl Task {
-    async fn new(id: u32, params: RenderParams) -> Result<Self> {
+    async fn new(id: u32, kind: TaskKind, params: RenderParams) -> Result<Self> {
         let mut fs = fs::fs_from_file(&params.path)
             .with_context(|| format!("读取谱面失败：{}", params.path.display()))?;
         let info = params.info.clone();
@@ -386,10 +409,19 @@ impl Task {
 
         let file_name = generate_filename(&info, &params.config, Some(params.path.as_path()));
 
-        let output = get_output_dir()?.join(file_name);
+        let output = match kind {
+            TaskKind::Render => get_output_dir()?.join(file_name),
+            TaskKind::Frames => get_output_dir()?.join(
+                Path::new(&file_name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("frames"),
+            ),
+        };
 
         Ok(Self {
             id,
+            kind,
             name: info.name,
             cover,
             output,
@@ -406,7 +438,7 @@ impl Task {
     /// 中途被打断的则回到 `Pending`、由 worker 重新排队。
     async fn restore(saved: SavedTask) -> Result<Self> {
         let output = saved.output.clone();
-        let mut task = Self::new(saved.id, saved.params).await?;
+        let mut task = Self::new(saved.id, saved.kind, saved.params).await?;
         task.output = output.clone();
         let output_text = output.display().to_string();
         *task.status.get_mut() = match saved.status {
@@ -441,6 +473,7 @@ impl Task {
         };
         SavedTask {
             id: self.id,
+            kind: self.kind,
             params: self.params.clone(),
             output: self.output.clone(),
             status,
@@ -611,7 +644,8 @@ impl Task {
 
         *self.status.lock().await = TaskStatus::Loading;
 
-        let mut child = cmd_hidden(crate::common::spawn_exe()?)
+        let mut command = cmd_hidden(crate::common::spawn_exe()?);
+        command
             .arg("render")
             .arg(ASSET_PATH.get().unwrap())
             // 它的 stderr 会被收进「输出」面板，面板按 ANSI 上色，所以让它照常带颜色码；
@@ -630,10 +664,16 @@ impl Task {
                     .map(|p| p.join("render-trace.log").display().to_string())
                     .unwrap_or_default(),
             )
+            // 子进程自己崩了、或者渲染失败，报告统一由这边的父进程写（它才知道这是哪个任务、
+            // 用户填的是什么），子进程看到这个变量就不再另写一份。
+            .env("DPR_CHILD_OF_TASK", self.id.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        if self.kind == TaskKind::Frames {
+            command.env("DPR_EXPORT_FRAMES", "1");
+        }
+        let mut child = command.spawn()?;
         let mut stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
@@ -830,14 +870,40 @@ impl Task {
         crate::common::console_progress_done();
         crate::common::set_console_title("DPRecorder");
         if !status.success() {
-            *self.status.lock().await = TaskStatus::Failed {
-                output: format!(
-                    "Child process exited abnormally ({:?})\n{}",
-                    status.code().unwrap_or_default(),
-                    output_stderr
+            let reported = output_stderr.contains("[进程] 执行失败")
+                || output_stderr.contains("[崩溃]")
+                || output_stderr.contains("[诊断]");
+            let output = task_failure_output(
+                &format!(
+                    "Child process exited abnormally ({})",
+                    match status.code() {
+                        Some(code) => diagnose::format_exit_code(code),
+                        // 拿不到退出码只有在进程被别的进程强行结束（任务管理器 / 系统回收）时发生
+                        None => "没有退出码，进程被强行结束".to_owned(),
+                    }
                 ),
-            };
+                reported,
+                &output_stderr,
+                &self.params,
+                &self.output,
+            );
+            // 这份文字也要进日志文件：面板里的东西重启就没了，日志还能翻
+            crate::common::log_line(&output);
+            *self.status.lock().await = TaskStatus::Failed { output };
             return Ok(());
+        }
+
+        // 子进程正常退出却没发 Done（旧版本或特殊分支）时也要落终态，别让任务永远卡在
+        // 「渲染中」，否则队列会一直占着那格并发额度。
+        let mut current = self.status.lock().await;
+        if !matches!(
+            *current,
+            TaskStatus::Done { .. } | TaskStatus::Failed { .. } | TaskStatus::Canceled { .. }
+        ) {
+            *current = TaskStatus::Done {
+                duration: start.elapsed().as_secs_f64(),
+                output: output_stderr,
+            };
         }
 
         Ok(())
@@ -862,6 +928,7 @@ impl Task {
     pub async fn to_view(&self) -> TaskView {
         TaskView {
             id: self.id,
+            kind: self.kind,
             name: self.name.clone(),
             output: self.output.clone(),
             info: self.params.info.clone(),
@@ -873,9 +940,192 @@ impl Task {
     }
 }
 
+/// 渲染任务失败时给「输出」面板的那段字。
+///
+/// 顺序按「别人拿到这段字能自己往下查」排：怎么死的 → 这次用的什么参数 → 报告在哪 →
+/// 子进程自己说了什么。`reported` 表示子进程自己已经打过错误信息（`[进程] 执行失败` /
+/// `[崩溃]`），那时只需要原样附上，不必再猜原因。
+fn task_failure_output(
+    head: &str,
+    reported: bool,
+    stderr: &str,
+    params: &RenderParams,
+    output: &Path,
+) -> String {
+    let mut text = format!("{head}\n");
+
+    if !reported {
+        // 子进程崩在原生层时一行错误都没有，界面能给出的只有「查什么」——不写清楚，
+        // 用户只会把「Child process exited abnormally」贴过来，谁也判断不了。
+        text.push_str(if stderr.trim().is_empty() {
+            "[诊断] 渲染进程一行输出都没有就退出了：不是谱面或配置报的错，而是进程在原生层被结束\n"
+        } else {
+            "[诊断] 渲染进程没有留下错误信息就退出了：多半是显卡驱动 / OpenGL / 编码器在原生层崩溃\n"
+        });
+        text.push_str(
+            "[诊断] 建议依次试：① 编码器换「软件编码器（Open source）」；② 关掉设置页的「高性能模式」；\
+             ③ 更新显卡驱动；④ 仍然失败就把下面这段输出和报告文件一起发过来\n",
+        );
+    }
+
+    // 先把能认出来的几类翻译成人话：面板里第一眼看到的就是「可能是什么问题」，
+    // 不用等用户去猜 ffmpeg 那几句英文。
+    let hints = diagnose::explain_log(stderr);
+    if !hints.is_empty() {
+        text.push_str("[诊断] 从渲染输出里认出了这些常见问题：\n");
+        for hint in &hints {
+            text.push_str(&format!(
+                "  · {}\n    出现的那一行：{}\n",
+                hint.hint, hint.line
+            ));
+        }
+    }
+
+    // 真正选中的编码器由子进程打印（软编 / 硬编、探测失败后换的那一个），从输出里捡回来最准。
+    let encoder = stderr
+        .lines()
+        .find_map(|line| {
+            line.split("[编码器] 选用 ")
+                .nth(1)
+                .map(|name| name.trim().to_owned())
+        })
+        .unwrap_or_else(|| "未知".to_owned());
+    text.push_str(&format!(
+        "[诊断] 本次渲染：{}\n",
+        describe_params(params, output, &encoder)
+    ));
+
+    // 谱面本身：名字、大小、改时间、从里面解析出来的曲目信息
+    let chart_text = describe_chart(params);
+    text.push_str(&format!("[诊断] 谱面：{chart_text}\n"));
+
+    if output.exists() {
+        let size = std::fs::metadata(output).map(|meta| meta.len()).unwrap_or(0);
+        text.push_str(&format!(
+            "[诊断] 输出文件已经写出一部分（{:.1} MB），不完整，确认前不要拿它发布\n",
+            size as f64 / 1024.0 / 1024.0
+        ));
+    }
+
+    // 一行摘要看不出「分离音轨 / 噪域 / 水面 / 按键高度」这些具体选项，整份配置原样贴出来：
+    // 键名跟 `defaults.json` 一致，收到报告的人可以直接对着改。
+    let config_text = serde_json::to_string_pretty(&params.config)
+        .unwrap_or_else(|err| format!("(配置序列化失败：{err})"));
+
+    let stderr_tail = diagnose::tail_lines(stderr, 400);
+    let hint_text = hints
+        .iter()
+        .map(|hint| format!("{}\n  出现的那一行：{}", hint.hint, hint.line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sections: Vec<(&str, &str)> = vec![
+        ("怎么失败的", head),
+        ("可能的原因", hint_text.as_str()),
+        ("谱面", &chart_text),
+        ("渲染配置", &config_text),
+        ("子进程输出", stderr_tail.as_str()),
+    ];
+    if let Some(path) = diagnose::write_report(
+        &format!("render-failed_{}", diagnose::chart_tag(&params.path)),
+        &sections,
+    ) {
+        text.push_str(&format!(
+            "[诊断] 失败报告（含 CPU / 内存 / 显卡 / 系统 / ffmpeg 版本）：{}\n",
+            path.display()
+        ));
+    }
+    text.push_str("\n---- 渲染配置 ----\n");
+    text.push_str(&config_text);
+    text.push('\n');
+    if !stderr.trim().is_empty() {
+        text.push_str("---- 渲染进程输出 ----\n");
+        text.push_str(stderr.trim_end());
+        text.push('\n');
+    }
+    text
+}
+
+/// `ChartFormat` 没实现 `Debug`，报告里要的是人看得懂的格式名。
+fn chart_format_name(format: &ChartFormat) -> &'static str {
+    match format {
+        ChartFormat::Rpe => "rpe",
+        ChartFormat::Pec => "pec",
+        ChartFormat::Pgr => "pgr",
+        ChartFormat::Pbc => "pbc",
+        ChartFormat::Rizline => "rizline",
+    }
+}
+
+/// 谱面文件那一段：文件名与大小 / 修改时间，以及从谱面里解析出来的曲目信息。
+///
+/// 报错时最常问的是「哪张谱面、什么版本」，光给路径不够：同名谱面在别处也有一份，
+/// 大小与修改时间才能确认是同一份文件。
+fn describe_chart(params: &RenderParams) -> String {
+    let path = &params.path;
+    let mut text = path.display().to_string();
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            text.push_str(&format!("（{:.2} MB", meta.len() as f64 / 1024.0 / 1024.0));
+            if let Some(modified) = meta.modified().ok().map(|time| {
+                chrono::DateTime::<Local>::from(time)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            }) {
+                text.push_str(&format!("，修改于 {modified}"));
+            }
+            text.push('）');
+        }
+        Err(err) => text.push_str(&format!("（读不到文件信息：{err}）")),
+    }
+    let info = &params.info;
+    text.push_str(&format!(
+        "\n  曲目 {} · 曲师 {} · 难度 {} Lv.{} · 谱师 {}",
+        info.name, info.composer, info.difficulty, info.level, info.charter
+    ));
+    if !info.chart.is_empty() {
+        let format = info
+            .format
+            .as_ref()
+            .map(chart_format_name)
+            .unwrap_or("未知格式");
+        text.push_str(&format!(
+            "\n  包内谱面 {} · 格式 {format} · 音乐 {} · 曲绘 {}",
+            info.chart, info.music, info.illustration
+        ));
+    }
+    text
+}
+
+/// 一行说清这次渲染的参数：报错时最常问的就是「什么分辨率、哪个编码器、开了哪些选项」。
+fn describe_params(params: &RenderParams, output: &Path, encoder: &str) -> String {
+    let config = &params.config;
+    let mut text = format!(
+        "谱面 {} · 输出 {} · {}x{} · {} fps · 编码器 {encoder}",
+        params.path.display(),
+        output.display(),
+        config.resolution.0,
+        config.resolution.1,
+        config.fps,
+    );
+    if config.high_performance {
+        text.push_str(" · 高性能模式 开");
+    }
+    if config.hires {
+        text.push_str(" · 高音质");
+    }
+    if config.render_scale != 1.0 {
+        text.push_str(&format!(" · 分辨率倍率 {}", config.render_scale));
+    }
+    if config.ending_length != 0.0 {
+        text.push_str(&format!(" · 结尾长度 {}s", config.ending_length));
+    }
+    text
+}
+
 #[derive(Serialize)]
 pub struct TaskView {
     pub id: u32,
+    pub kind: TaskKind,
     name: String,
     pub output: PathBuf,
     info: ChartInfo,
@@ -959,17 +1209,28 @@ impl TaskQueue {
                     // 任务跑完（成功/失败/取消）要把终态写回 `tasks.json`：关掉程序再打开，
                     // 列表里「已完成 / 失败」的历史也还在
                     let finished_tasks = Arc::clone(&worker_tasks);
+                    RENDER_ACTIVE.store(true, Ordering::SeqCst);
                     tokio::spawn(async move {
                         if let Err(err) = task.run().await {
                             // 失败时进度行还挂在最后一行上，先收尾，别让错误信息接在进度后面
                             crate::common::console_progress_done();
                             crate::common::set_console_title("DPRecorder");
-                            error!("[任务] #{} 失败：{}", task.id, crate::common::error_chain(&err));
+                            let chain = crate::common::error_chain(&err);
+                            error!("[任务] #{} 失败：{chain}", task.id);
+                            // 这条错误发生在**任务本身**（起子进程失败、写参数失败……），
+                            // 子进程没跑起来，所以输出里只有这一句，没有渲染日志可附。
+                            let output = task_failure_output(
+                                &format!("任务没有跑起来：{chain}"),
+                                true,
+                                "",
+                                &task.params,
+                                &task.output,
+                            );
+                            crate::common::log_line(&output);
                             let mut status = task.status.lock().await;
-                            *status = TaskStatus::Failed {
-                                output: crate::common::error_chain(&err),
-                            };
+                            *status = TaskStatus::Failed { output };
                         }
+                        RENDER_ACTIVE.store(false, Ordering::SeqCst);
                         drop(permit);
                         save_tasks(&finished_tasks).await;
                     });
@@ -1004,9 +1265,18 @@ impl TaskQueue {
     }
 
     pub async fn post(&self, params: RenderParams) -> Result<u32> {
+        self.post_kind(TaskKind::Render, params).await
+    }
+
+    /// 把一次逐帧导出排进同一个队列（与成片渲染共用并发额度与顺序）。
+    pub async fn post_frames(&self, params: RenderParams) -> Result<u32> {
+        self.post_kind(TaskKind::Frames, params).await
+    }
+
+    async fn post_kind(&self, kind: TaskKind, params: RenderParams) -> Result<u32> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.tasks.lock().await;
-        let task = Arc::new(Task::new(id, params).await?);
+        let task = Arc::new(Task::new(id, kind, params).await?);
         guard.push(Arc::clone(&task));
         self.sender.send(task)?;
         drop(guard);
@@ -1053,9 +1323,15 @@ impl TaskQueue {
         // worker 手里那个 `Arc<Task>` 照样继续渲染 —— 不置取消位的话它会变成一条
         // 「看不见的任务」，继续写文件、继续占着那一格并发额度（「批量移除后还在渲染」就是它）。
         task.cancel();
-        if remove_file && task.output.exists() && task.output.is_file() {
-            // 刚取消的任务：ffmpeg 那头的文件锁可能还在，退避重试几秒（见 `remove_file_retry`）
-            remove_file_retry(&task.output).await?;
+        if remove_file {
+            if task.kind == TaskKind::Frames {
+                if task.output.is_dir() {
+                    remove_dir_retry(&task.output).await?;
+                }
+            } else if task.output.is_file() {
+                // 刚取消的任务：ffmpeg 那头的文件锁可能还在，退避重试几秒（见 `remove_file_retry`）
+                remove_file_retry(&task.output).await?;
+            }
         }
         self.remove(id).await;
         self.save().await;
@@ -1117,4 +1393,3 @@ impl Drop for TaskQueue {
         self.worker.abort();
     }
 }
-
