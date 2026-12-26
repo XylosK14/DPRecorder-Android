@@ -26,6 +26,20 @@ import CfgSwitch from './components/CfgSwitch.vue';
 import PhiGroup from './components/PhiGroup.vue';
 import BilibiliIcon from './components/BilibiliIcon.vue';
 import { useStorage } from '@vueuse/core';
+import { getVersion } from '@tauri-apps/api/app';
+import {
+  copyText,
+  devGrid,
+  devInvokeLog,
+  devNoAnim,
+  devOutline,
+  devPerf,
+  devPerfDetail,
+  devSlowFrame,
+  deviceInfoText,
+  resetAllPrefs,
+  devUnlocked,
+} from './devtools';
 import { finishPageLoad } from './pageLoad';
 import { resetWorkingConfig } from './config/workingConfig';
 
@@ -553,10 +567,8 @@ async function testEncoderAvc() {
 const debugEnabled = useStorage<boolean>('phi.debug.enabled', false);
 
 /* ---------------------- 开发者选项 ---------------------- */
-/** 总开关：关着时下面每一条都锁着（纯界面偏好，存 localStorage） */
-const devUnlocked = useStorage<boolean>('phi.dev.enabled', false);
-/** 性能覆盖层：右下角画 FPS / 堆内存 / DOM 节点（`App.vue` 读同一个键） */
-const perfOverlay = useStorage<boolean>('phi.dev.perf', false);
+// 总开关与下面每一条开关都在 `devtools.ts` 里（模块级单例），这里 import 进来直接用：
+// 主界面和设置页共用同一个 ref，拨完立刻生效。
 
 /**
  * 清空界面记忆：折叠状态、侧栏宽度、分区总开关这些「界面偏好」键。
@@ -573,6 +585,39 @@ function resetUiMemory() {
   );
   for (const key of keys) localStorage.removeItem(key);
   toast(t('dev-reset-done'), 'success');
+}
+
+/* 复制设备信息：版本号跟后端要一次（预览环境没有这个命令，就写「未知」），其余从 WebView 拿 */
+const copyingInfo = ref(false);
+async function copyDeviceInfo() {
+  copyingInfo.value = true;
+  let version = '未知';
+  try {
+    version = await getVersion();
+  } catch {
+    /* 取不到版本不影响其余字段，留着「未知」 */
+  }
+  const ok = await copyText(deviceInfoText(version));
+  copyingInfo.value = false;
+  toast(ok ? t('dev-copy-info-done') : t('dev-copy-info-fail'), ok ? 'success' : 'error');
+}
+
+/* 重置全部本地偏好：第一下只「上膛」，3 秒内再点一下才真清 —— 免得手滑把界面记忆全清了 */
+const resetArmed = ref(false);
+let resetTimer: ReturnType<typeof setTimeout> | undefined;
+function onResetAllClick() {
+  if (!resetArmed.value) {
+    resetArmed.value = true;
+    clearTimeout(resetTimer);
+    resetTimer = setTimeout(() => {
+      resetArmed.value = false;
+    }, 3000);
+    return;
+  }
+  clearTimeout(resetTimer);
+  resetArmed.value = false;
+  const count = resetAllPrefs();
+  toast(t('dev-reset-all-done', { n: count }), 'success');
 }
 
 /** 「默认展开侧边栏」的默认值（也是重置时填回去的那个值：勾上） */
@@ -789,12 +834,25 @@ const forkedDeps = [
               <CfgSwitch :label="t('high-performance')" :tip="t('high-performance-tip')" v-model="config.highPerformance" field="highPerformance" :disabled="!devUnlocked"></CfgSwitch>
               <CfgSwitch :label="t('show-debug')" :tip="t('show-debug-tip')" v-model="debugEnabled" :default="false" :disabled="!devUnlocked"></CfgSwitch>
               <CfgSwitch :label="t('enable-play-button')" :tip="t('enable-play-button-tip')" :default="DEFAULT_APP_CONFIG.enablePlayButton" v-model="config.enablePlayButton" :disabled="!devUnlocked"></CfgSwitch>
-              <CfgSwitch :label="t('dev-perf-overlay')" :tip="t('dev-perf-overlay-tip')" v-model="perfOverlay" :default="false" :disabled="!devUnlocked"></CfgSwitch>
+              <CfgSwitch :label="t('dev-perf-overlay')" :tip="t('dev-perf-overlay-tip')" v-model="devPerf" :disabled="!devUnlocked"></CfgSwitch>
+              <!-- 下面两条都是覆盖层的细化，覆盖层没开时锁着（开了也没东西可显示） -->
+              <CfgSwitch :label="t('dev-perf-detail')" :tip="t('dev-perf-detail-tip')" v-model="devPerfDetail" :disabled="!devUnlocked || !devPerf"></CfgSwitch>
+              <CfgSwitch :label="t('dev-slow-frame')" :tip="t('dev-slow-frame-tip')" v-model="devSlowFrame" :disabled="!devUnlocked || !devPerf"></CfgSwitch>
+              <CfgSwitch :label="t('dev-invoke-log')" :tip="t('dev-invoke-log-tip')" v-model="devInvokeLog" :disabled="!devUnlocked"></CfgSwitch>
+              <CfgSwitch :label="t('dev-no-anim')" :tip="t('dev-no-anim-tip')" v-model="devNoAnim" :disabled="!devUnlocked"></CfgSwitch>
+              <CfgSwitch :label="t('dev-outline')" :tip="t('dev-outline-tip')" v-model="devOutline" :disabled="!devUnlocked"></CfgSwitch>
+              <CfgSwitch :label="t('dev-grid')" :tip="t('dev-grid-tip')" v-model="devGrid" :disabled="!devUnlocked"></CfgSwitch>
               <CfgField :label="t('dev-open-log')" :tip="t('dev-open-log-tip')" :default="null">
                 <v-btn size="small" variant="tonal" :disabled="!devUnlocked" @click="openLogDir">{{ t('dev-open-log-btn') }}</v-btn>
               </CfgField>
               <CfgField :label="t('dev-reset-ui')" :tip="t('dev-reset-ui-tip')" :default="null">
                 <v-btn size="small" variant="tonal" :disabled="!devUnlocked" @click="resetUiMemory">{{ t('dev-reset-ui-btn') }}</v-btn>
+              </CfgField>
+              <CfgField :label="t('dev-copy-info')" :tip="t('dev-copy-info-tip')" :default="null">
+                <v-btn size="small" variant="tonal" :disabled="!devUnlocked" :loading="copyingInfo" @click="copyDeviceInfo">{{ t('dev-copy-info-btn') }}</v-btn>
+              </CfgField>
+              <CfgField :label="t('dev-reset-all')" :tip="t('dev-reset-all-tip')" :default="null">
+                <v-btn size="small" :variant="resetArmed ? 'flat' : 'tonal'" :color="resetArmed ? 'error' : undefined" :disabled="!devUnlocked" @click="onResetAllClick">{{ resetArmed ? t('dev-reset-all-armed') : t('dev-reset-all-btn') }}</v-btn>
               </CfgField>
             </div>
           </PhiGroup>

@@ -13,6 +13,15 @@ import { listen } from '@tauri-apps/api/event';
 // 表现为点击链接无法唤醒浏览器。
 import { clamp, useStorage } from '@vueuse/core';
 
+import {
+  devPerf,
+  devPerfDetail,
+  devSlowFrame,
+  devStats,
+  devUnlocked,
+  initDevtools,
+} from './devtools';
+
 const onLoaded = ref<() => void>();
 const component = ref();
 
@@ -160,51 +169,83 @@ function navActive(name: string) {
 const settingsNav = computed(() => [{ name: 'settings', icon: 'mdi-cog', label: t('settings') }]);
 
 /**
- * 开发者选项的捷径：**Ctrl+Shift+点击左栏的「设置」** 直接把它解锁（设置页里也有同一个总开关）。
- * 键与 `SettingsView.vue` 共用。两处各自持有一份 `useStorage` 引用、互相不同步，
- * 所以这里以 localStorage 里的值为准来取反（设置页是导航后才挂载的，挂载时读到的就是新值）。
+ * 开发者选项的捷径：**Ctrl+Shift+点击左栏的「设置」**（或任意页面按 Ctrl+Shift+D）
+ * 直接切换总闸。`devUnlocked` 是 `devtools.ts` 里的模块级单例，与设置页共用一个 ref，
+ * 所以拨完再进设置页看到的就是解锁态，不用刷新。
  */
-const devUnlocked = useStorage<boolean>('phi.dev.enabled', false);
 function onSettingsClick(name: string, event: MouseEvent) {
-  if (event.ctrlKey && event.shiftKey) {
-    const next = localStorage.getItem('phi.dev.enabled') !== 'true';
-    localStorage.setItem('phi.dev.enabled', String(next));
-    devUnlocked.value = next;
-  }
+  if (event.ctrlKey && event.shiftKey) devUnlocked.value = !devUnlocked.value;
   routerPush(name);
 }
 
 /* ---------------------- 开发者选项 · 性能覆盖层 ---------------------- */
-/** 右下角常驻的小块：FPS / 堆内存 / DOM 节点数（`SettingsView` 里那个开关写同一个键） */
-const devPerf = useStorage<boolean>('phi.dev.perf', false);
+/**
+ * 右下角常驻的小块。基础行：FPS / 堆内存 / DOM 节点；
+ * 开了「详细性能」再加「最长帧 + WebView 主版本」，开了「慢帧告警」就把超 50ms 的帧数出来并转红。
+ * 数字 500ms 刷一次 —— 逐帧改 DOM 会让覆盖层自己变成卡顿来源。
+ */
 const perfText = ref('');
+const perfSub = ref('');
+const perfWarn = ref(false);
 let perfRaf = 0;
 let perfFrames = 0;
 let perfLast = 0;
+let perfLastFrame = 0;
+
+function perfFlush(now: number) {
+  const fps = Math.round((perfFrames * 1000) / Math.max(1, now - perfLast));
+  const heap = (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory;
+  const mb = heap ? (heap.usedJSHeapSize / 1048576).toFixed(1) : '—';
+  const dom = document.getElementsByTagName('*').length;
+  const parts = [`${fps} FPS`];
+  if (devPerfDetail.value) parts.push(`最长 ${devStats.worstFrame.toFixed(1)}ms`);
+  if (devSlowFrame.value) parts.push(`慢帧 ${devStats.slowFrame}`);
+  parts.push(`${mb} MB`, `${dom} DOM`);
+  if (devPerfDetail.value) {
+    const webView = /Chrome\/(\d+)/.exec(navigator.userAgent)?.[1] ?? '?';
+    parts.push(`WV ${webView}`, `DPR ${window.devicePixelRatio}x`);
+  }
+  perfText.value = parts.join(' · ');
+  perfSub.value = devPerfDetail.value
+    ? `IPC ${devStats.calls} 次 · 累计 ${Math.round(devStats.totalMs)}ms${devStats.last ? ` · 最近 ${devStats.last}` : ''}`
+    : '';
+  perfWarn.value = devSlowFrame.value && devStats.slowFrame > 0;
+  perfFrames = 0;
+  devStats.slowFrame = 0;
+  devStats.worstFrame = 0;
+  perfLast = now;
+}
 
 function perfLoop(now: number) {
-  if (!perfLast) perfLast = now;
-  perfFrames += 1;
-  // 每 500ms 刷一次数字：逐帧改 DOM 会让覆盖层自己变成卡顿来源
-  if (now - perfLast >= 500) {
-    const fps = Math.round((perfFrames * 1000) / (now - perfLast));
-    const heap = (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory;
-    const mb = heap ? (heap.usedJSHeapSize / 1048576).toFixed(1) : '—';
-    perfText.value = `${fps} FPS · ${mb} MB · ${document.getElementsByTagName('*').length} DOM`;
-    perfFrames = 0;
-    perfLast = now;
+  if (perfLastFrame) {
+    const dt = now - perfLastFrame;
+    if (dt > devStats.worstFrame) devStats.worstFrame = dt;
+    if (dt > 50) devStats.slowFrame += 1;
   }
+  perfLastFrame = now;
+  perfFrames += 1;
+  if (!perfLast) perfLast = now;
+  if (now - perfLast >= 500) perfFlush(now);
   perfRaf = requestAnimationFrame(perfLoop);
 }
 
-watch(devPerf, (on) => {
+watch([devPerf, devPerfDetail, devSlowFrame], () => {
   cancelAnimationFrame(perfRaf);
   perfRaf = 0;
   perfText.value = '';
+  perfSub.value = '';
+  perfWarn.value = false;
   perfFrames = 0;
   perfLast = 0;
-  if (on) perfRaf = requestAnimationFrame(perfLoop);
+  perfLastFrame = 0;
+  devStats.slowFrame = 0;
+  devStats.worstFrame = 0;
+  if (devPerf.value) perfRaf = requestAnimationFrame(perfLoop);
 }, { immediate: true });
+
+onMounted(() => {
+  initDevtools();
+});
 
 onUnmounted(() => {
   cancelAnimationFrame(perfRaf);
@@ -809,7 +850,10 @@ onUnmounted(() => {
       </div>
     </Teleport>
     <!-- 开发者选项·性能覆盖层：只在设置里打开时出现，纯展示、不吃点击 -->
-    <div v-if="devPerf" class="dev-perf">{{ perfText || '…' }}</div>
+    <div v-if="devPerf" class="dev-perf" :class="{ 'dev-perf--warn': perfWarn }">
+      <div>{{ perfText || '…' }}</div>
+      <div v-if="perfSub" class="dev-perf__sub">{{ perfSub }}</div>
+    </div>
     <!-- 渲染中关窗口：后端拦下关闭请求后发 `close-render-confirm`，弹窗格式与任务页的取消询问一致 -->
     <v-dialog v-model="closeRenderDialog" width="auto" min-width="400px" class="log-card-bg">
       <v-card class="log-card-only-window">
@@ -931,12 +975,14 @@ html {
   letter-spacing: 0.02em;
 }
 
-/* 开发者选项·性能覆盖层：右下角一块半透明小字，z-index 高到能压住弹窗背景，
+/* 开发者选项·性能覆盖层：右上角一块半透明小字，z-index 高到能压住弹窗背景，
    但 pointer-events: none —— 永远不挡点击 */
 .dev-perf {
   position: fixed;
+  /* 贴右上角、压在标题栏下面：右下角正好是渲染页的动作条（游玩/预览/渲染），
+     覆盖层虽然不吃点击，但盖住按钮文字没法看 */
+  top: calc(var(--phi-titlebar-height) + var(--phi-space-2));
   right: var(--phi-space-3);
-  bottom: var(--phi-space-3);
   z-index: 9999;
   padding: 2px 8px;
   border: 0.5px solid var(--phi-border-l3);
@@ -947,6 +993,20 @@ html {
   font-size: 0.68rem;
   line-height: 16px;
   pointer-events: none;
+}
+
+/* 慢帧告警时的覆盖层：只换颜色，不闪 —— 闪烁本身就会被算成掉帧 */
+.dev-perf--warn {
+  color: #ff9d9d;
+  border-color: color-mix(in srgb, #ff6b6b 46%, transparent);
+}
+
+.dev-perf__sub {
+  margin-top: 2px;
+  padding-top: 2px;
+  border-top: 0.5px solid var(--phi-border-l2);
+  color: var(--phi-label-caption);
+  font-size: 0.62rem;
 }
 
 .phi-titlebar__spacer {
