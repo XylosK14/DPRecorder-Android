@@ -434,7 +434,8 @@ useWindowListen<FileDropEvent>('tauri://drag-drop', async (event) => {
 
   // 只支持拖动导入谱面: 拖入后直接解析, 并回到"渲染参数"页(谱面信息就在这一页最下面)
   fileHovering.value = false;
-  await loadChart(files[0] as string);
+  const first = files[0];
+  if (first) await loadChart(first);
 });
 
 async function onPageDown(event: KeyboardEvent) {
@@ -880,7 +881,6 @@ const configInQuery = router.currentRoute.value.query.config;
 // 参数(分辨率等)沿用跳转方传来的内容
 if (isString(chartInQuery)) {
   onMounted(async () => {
-    isMobile.value = await isMobilePlatform();
     await loadChart(chartInQuery, isString(infoInQuery) ? (JSON.parse(infoInQuery) as ChartInfo) : undefined, isString(configInQuery) ? (JSON.parse(configInQuery) as RenderConfig) : undefined);
     // 谱面解析完、那枚「游玩」按钮的状态也定下来之后，才揭开内容区那层转圈（见 `./pageLoad`）
     await appConfigReady;
@@ -945,6 +945,8 @@ watch([offsetText, scoreTotalText], ([offset, scoreTotal]) => {
 
 if (!isString(chartInQuery)) {
   onMounted(async () => {
+    // 平台判定放在这里而不是上面的「带参数跳转」分支里：那个分支只有 query 带谱面时才跑
+    isMobile.value = await isMobilePlatform();
     try {
       // 先把「谱面信息」这边的常驻值放回去（Tip 与最近一次导入的谱面本身；
       // 谱面侧渲染参数已经是配置项，由下面 `restoreWorking(saved)` 一并读回）

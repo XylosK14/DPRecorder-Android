@@ -35,6 +35,9 @@ export async function pickChartFolder(): Promise<string | null> {
   return toLocalPath(picked);
 }
 
+/** 选择器是否正开着（防连点叠窗） */
+let picking = false;
+
 async function toLocalPath(picked: string): Promise<string> {
   if (!picked.startsWith('content://') && !picked.startsWith('file://')) {
     return picked;
@@ -54,14 +57,30 @@ export async function pickLocalPaths(options?: {
   title?: string;
   filters?: Array<{ name: string; extensions: string[] }>;
 }): Promise<string[]> {
-  const { multiple = false, directory = false, title, filters } = options ?? {};
-  const picked = await dialog.open({ multiple, directory, title, filters });
-  if (!picked) return [];
-  const list = Array.isArray(picked) ? picked : [picked];
-  const out: string[] = [];
-  for (const item of list) {
-    if (typeof item !== 'string') continue;
-    out.push(await toLocalPath(item));
+  // 同一时刻只允许一个选择器：安卓上连点两下会叠出两个系统选择器，第二个返回时第一个还在等
+  if (picking) return [];
+  picking = true;
+  try {
+    const { multiple = false, directory = false, title, filters } = options ?? {};
+    const picked = await dialog.open({ multiple, directory, title, filters });
+    if (!picked) return [];
+    const list = Array.isArray(picked) ? picked : [picked];
+    const out: string[] = [];
+    for (const item of list) {
+      if (typeof item !== 'string') continue;
+      // 单个文件拷失败不该把整批都丢掉：提示已经由 toLocalPath 弹过，这里跳过它继续
+      try {
+        out.push(await toLocalPath(item));
+      } catch {
+        /* 已提示，忽略这一个 */
+      }
+    }
+    return out;
+  } catch (error) {
+    // 选择器本身打不开（缺权限、插件异常）：提示一次，返回空数组，别把 rejection 抛给调用方
+    toastError(error);
+    return [];
+  } finally {
+    picking = false;
   }
-  return out;
 }
