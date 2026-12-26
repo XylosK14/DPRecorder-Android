@@ -175,6 +175,7 @@ const lvlText = computed(() => formatLvl(props.info?.lvl));
     class="chart-hero--empty"
     :format="format"
     :hint="t('choose.can-also-drop')"
+    @pick="emit('pick')"
     @clear="emit('clear')"
   />
   <div v-else class="chart-hero">

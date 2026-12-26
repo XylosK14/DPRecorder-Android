@@ -289,7 +289,6 @@ pub fn run() -> Result<()> {
             render::save_chart_animation,
             render::debug_preview_config,
                 get_app_dir,
-                check_update,
                 get_respack_dir_path,
                 get_appendant_dir_path,
                 get_log_dir_path,
