@@ -8,7 +8,7 @@ const { t } = useI18n();
 import { invoke } from '@tauri-apps/api/core';
 import { event } from '@tauri-apps/api';
 
-import { toastError, RULES, toast, anyFilter, isString, openExternal, useWindowListen } from './common';
+import { toastError, RULES, toast, anyFilter, isString, openExternal, useWindowListen, isMobilePlatform } from './common';
 import { enterFullscreen } from './fullscreen';
 import { DEFAULT_APP_CONFIG, DEFAULT_RENDER_CONFIG } from './model';
 import {
@@ -627,6 +627,8 @@ async function postRender() {
 
 const loadingNext = ref(false);
 const loadingPreview = ref(false);
+/** 安卓/iOS：不靠「设置里打开逐帧导出」也直接给「游玩」按钮 */
+const isMobile = ref(false);
 const loadingPlay = ref(false);
 const loadingTweakoffset = ref(false);
 const loadingFrames = ref(false);
@@ -878,6 +880,7 @@ const configInQuery = router.currentRoute.value.query.config;
 // 参数(分辨率等)沿用跳转方传来的内容
 if (isString(chartInQuery)) {
   onMounted(async () => {
+    isMobile.value = await isMobilePlatform();
     await loadChart(chartInQuery, isString(infoInQuery) ? (JSON.parse(infoInQuery) as ChartInfo) : undefined, isString(configInQuery) ? (JSON.parse(configInQuery) as RenderConfig) : undefined);
     // 谱面解析完、那枚「游玩」按钮的状态也定下来之后，才揭开内容区那层转圈（见 `./pageLoad`）
     await appConfigReady;
@@ -1198,7 +1201,7 @@ watch(() => chartInfo.value?.tags ?? [], (newVal, oldVal) => {
       <v-spacer />
       <!-- 「逐帧导出」与「游玩」默认关闭, 在「设置」里打开才显示 -->
       <v-btn v-if="appConfig.enablePlayButton" :loading="loadingFrames" :disabled="!chartInfo" variant="tonal" @click="exportFrames">{{ t('export-frames') }}</v-btn>
-      <v-btn v-if="appConfig.enablePlayButton" :loading="loadingPlay" :disabled="!chartInfo" variant="tonal" @click="previewPlay">{{ t('play') }}</v-btn>
+      <v-btn v-if="appConfig.enablePlayButton || isMobile" :loading="loadingPlay" :disabled="!chartInfo" variant="tonal" @click="previewPlay">{{ t('play') }}</v-btn>
       <v-btn :loading="loadingPreview" :disabled="!chartInfo" variant="tonal" @click="previewChart" class="gradient-primary">{{ t('preview') }}</v-btn>
       <v-btn :loading="loadingNext" variant="tonal" :disabled="!chartInfo" @click="moveNext" class="gradient-primary">{{ t('render') }}</v-btn>
     </div>
@@ -1394,6 +1397,19 @@ watch(() => chartInfo.value?.tags ?? [], (newVal, oldVal) => {
 
 .render-view__actions .v-btn:disabled .v-btn__content {
   color: var(--phi-label-secondary) !important;
+}
+
+/* 禁用态（还没导入谱面时）不能变成「空灰块」：背景与文字都写死，
+   tonal 变体在安卓 WebView 上靠主题色算出来的是同色，文字会消失。 */
+.render-view__actions .v-btn.v-btn--disabled {
+  background: var(--phi-bg-layer-3) !important;
+  color: var(--phi-label-secondary) !important;
+  opacity: 1 !important;
+}
+
+.render-view__actions .v-btn.gradient-primary.v-btn--disabled {
+  background: color-mix(in srgb, #7aaaff 34%, var(--phi-bg-layer-2)) !important;
+  color: var(--phi-label-primary) !important;
 }
 
 .v-text-field :deep(.v-field--focused) {
