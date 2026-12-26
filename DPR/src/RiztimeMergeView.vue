@@ -17,6 +17,7 @@ import ChartHero from '@/components/ChartHero.vue';
 import PhiGroup from '@/components/PhiGroup.vue';
 import PhiSection from '@/components/PhiSection.vue';
 import { toast, toastError, useWindowListen } from '@/common';
+import { pickLocalPaths } from '@/pick';
 import type { ChartInfo } from '@/model';
 import { finishPageLoad } from '@/pageLoad';
 
@@ -152,6 +153,16 @@ function clearSlot(slot: DropSlot) {
     phigrosPath.value = '';
     phigrosProbe.value = null;
   }
+}
+
+/**
+ * 点击导入：手机上没有拖放，点任一栏的横幅都会弹系统文件选择器。
+ * 选中的谱面是 Rizline 还是 Phigros 由后端 `dpe_riztime_import` 自己判定，不用指定栏目。
+ */
+async function pickSlot() {
+  const paths = await pickLocalPaths({ title: '选择谱面' });
+  const path = paths[0];
+  if (path) await probePath(path);
 }
 
 async function probePath(path: string) {
@@ -305,6 +316,7 @@ onMounted(async () => {
               :path="rizlinePath"
               :asset-path="rizlineProbe?.root || rizlinePath"
               format="Rizline 谱面"
+              @pick="pickSlot"
               @clear="clearSlot('rizline')"
             ></ChartHero>
           </template>
@@ -323,6 +335,7 @@ onMounted(async () => {
               :path="phigrosPath"
               :asset-path="phigrosProbe?.root || phigrosPath"
               format="Phigros 谱面"
+              @pick="pickSlot"
               @clear="clearSlot('phigros')"
             ></ChartHero>
           </template>

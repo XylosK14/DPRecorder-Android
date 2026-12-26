@@ -20,6 +20,7 @@ import ChartHero from '@/components/ChartHero.vue';
 import PhiGroup from '@/components/PhiGroup.vue';
 import PhiSection from '@/components/PhiSection.vue';
 import { toast, toastError, useWindowListen } from '@/common';
+import { pickLocalPaths } from '@/pick';
 import type { ChartInfo } from '@/model';
 import { finishPageLoad } from '@/pageLoad';
 
@@ -152,6 +153,13 @@ function isPjskPath(path: string) {
   return !name.includes('.') || /\.(json|zip)$/i.test(name);
 }
 
+/** 点击导入：手机上没有拖放，点横幅（或空态）弹系统文件选择器，选完走和拖入完全一样的校验。 */
+async function pickChart() {
+  const paths = await pickLocalPaths({ title: '选择谱面' });
+  const path = paths[0];
+  if (path) await dropPath(path);
+}
+
 async function dropPath(path: string) {
   if (!isPjskPath(path)) {
     toast(t('pjsk-not-pjsk'), 'error');
@@ -282,6 +290,7 @@ onMounted(async () => {
               :path="inputPath"
               :asset-path="assetRoot"
               format="PJSK 谱面"
+              @pick="pickChart"
               @clear="clearInput"
             ></ChartHero>
           </template>
