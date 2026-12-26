@@ -550,8 +550,30 @@ async function testEncoderAvc() {
  *   （`App.vue` 的 `onSettingsClick`，共用这个键）。
  * - `debugEnabled`：勾上后「渲染」页才显示「谱面·调试」分区（`ConfigView.vue` 读同一个键）。
  */
-const debugRevealed = useStorage<boolean>('phi.debug.revealed', false);
 const debugEnabled = useStorage<boolean>('phi.debug.enabled', false);
+
+/* ---------------------- 开发者选项 ---------------------- */
+/** 总开关：关着时下面每一条都锁着（纯界面偏好，存 localStorage） */
+const devUnlocked = useStorage<boolean>('phi.dev.enabled', false);
+/** 性能覆盖层：右下角画 FPS / 堆内存 / DOM 节点（`App.vue` 读同一个键） */
+const perfOverlay = useStorage<boolean>('phi.dev.perf', false);
+
+/**
+ * 清空界面记忆：折叠状态、侧栏宽度、分区总开关这些「界面偏好」键。
+ * 不碰 `config.toml`、不碰谱面、不碰渲染预设 —— 只是把记忆的界面还原成初次打开的样子。
+ */
+function resetUiMemory() {
+  const keys = Object.keys(localStorage).filter(
+    (key) =>
+      key.startsWith('phi.section.') ||
+      key.startsWith('phi.gate.') ||
+      key === 'navRailCollapsed' ||
+      key === 'navGroupOpen' ||
+      key === 'listExpand',
+  );
+  for (const key of keys) localStorage.removeItem(key);
+  toast(t('dev-reset-done'), 'success');
+}
 
 /** 「默认展开侧边栏」的默认值（也是重置时填回去的那个值：勾上） */
 const LIST_EXPAND_DEFAULT = true;
@@ -734,24 +756,6 @@ const forkedDeps = [
               <CfgField :label="t('encoder-hevc')" :tip="t('encoder-tip')" :default="DEFAULT_APP_CONFIG.encoderHevc">
                 <v-text-field clearable density="compact" hide-details="auto" v-model="config.encoderHevc" :append-inner-icon="getEncoderIcon" @click:append-inner="getEncoder(true)" @contextmenu="testEncoderHevc"></v-text-field>
               </CfgField>
-              <!-- 「显示详细日志」这条**入口隐藏**：开关本体、locale 里的两个键、以及后端读
-                   `config.showDetailedLog` 全都原样留着 —— 旧配置里存过 false 也不会被改写，
-                   想改直接编辑 `config.toml`。要恢复就把下面的 v-if="false" 去掉。 -->
-              <CfgSwitch v-if="false" :label="t('show-detailed-log')" :tip="t('show-detailed-log-tip')" :default="DEFAULT_APP_CONFIG.showDetailedLog" v-model="config.showDetailedLog"></CfgSwitch>
-              <!-- 「显示隐藏选项」：这一条本身也要先被露出来 —— Ctrl+Shift+点击左栏的「设置」才出现，
-                   之后按 localStorage 记着。勾上后「渲染」页末尾才会多出「谱面·调试」分区。 -->
-              <CfgSwitch v-if="debugRevealed" :label="t('show-debug')" :tip="t('show-debug-tip')" v-model="debugEnabled" :default="false"></CfgSwitch>
-              <CfgSwitch v-if="debugEnabled" :label="t('enable-play-button')" :tip="t('enable-play-button-tip')" :default="DEFAULT_APP_CONFIG.enablePlayButton" v-model="config.enablePlayButton"></CfgSwitch>
-              <!-- 「高性能模式」：它跟上面那个「默认展开侧边栏」是两回事：那一个是纯界面偏好（存
-                   localStorage），这个是 app 配置项（写进 `config.toml`），由后端在提交渲染 /
-                   游玩时注入那个渲染进程 —— 值落在 `config.highPerformance`。
-                   **入口隐藏起来**（同上面「开启『游玩』按钮」的做法），
-                   开关本体、`AppConfig.highPerformance` 字段、后端的注入、
-                   locale 里的 `high-performance` / `high-performance-tip` 全都原样留着 ——
-                   要恢复就把下面的 `v-if="false"` 去掉。隐藏期间想用这个模式，直接编辑
-                   应用配置 `config.toml` 里的 `highPerformance = true`（设置页不做任何改写，
-                   手动改的值也不会被存回去时抹掉）。 -->
-              <CfgSwitch v-if="false" :label="t('high-performance')" :tip="t('high-performance-tip')" v-model="config.highPerformance" field="highPerformance"></CfgSwitch>
               <CfgSlider :label="t('strip-width')" :tip="t('strip-width-tip')" :min="15" :max="100" :step="1" unit="%" range="15~100" :default="STRIP_WIDTH_DEFAULT" v-model="stripWidth"></CfgSlider>
               <!-- 「PEZ 默认打开方式」：把 .pez 关联到当前程序。图标直接用程序自己的
                    （`assets/favicon.png`），改图标时这里跟着变，不用另存一枚。
@@ -771,6 +775,26 @@ const forkedDeps = [
               <!-- DPE 的输出目录：位置固定在程序旁边，不给改，所以只读显示。 -->
               <CfgField :label="t('dpe-output-dir')" :tip="t('dpe-output-dir-tip')" :default="'程序目录/dpe'">
                 <v-text-field class="settings-path--default" readonly density="compact" hide-details="auto" v-model="dpeOutputDirShown" :title="dpeOutputDir" append-inner-icon="mdi-folder-open" @click:append-inner="openDpeOutputDir" @contextmenu="openDpeOutputDir"></v-text-field>
+              </CfgField>
+            </div>
+          </PhiGroup>
+
+          <!-- 开发者选项：默认整组锁着，只有总开关打开后下面的开关才能点。
+               这里的每一条都真会生效 —— 详细日志 / 高性能模式由后端读 `config.toml`，
+               性能覆盖层是前端自绘，其余是渲染页的调试补充。 -->
+          <PhiGroup id="grp-setting-dev" :title="t('developer')" plain>
+            <div class="cfg-grid">
+              <CfgSwitch :label="t('dev-unlock')" :tip="t('dev-unlock-tip')" v-model="devUnlocked" :default="false"></CfgSwitch>
+              <CfgSwitch :label="t('show-detailed-log')" :tip="t('show-detailed-log-tip')" :default="DEFAULT_APP_CONFIG.showDetailedLog" v-model="config.showDetailedLog" :disabled="!devUnlocked"></CfgSwitch>
+              <CfgSwitch :label="t('high-performance')" :tip="t('high-performance-tip')" v-model="config.highPerformance" field="highPerformance" :disabled="!devUnlocked"></CfgSwitch>
+              <CfgSwitch :label="t('show-debug')" :tip="t('show-debug-tip')" v-model="debugEnabled" :default="false" :disabled="!devUnlocked"></CfgSwitch>
+              <CfgSwitch :label="t('enable-play-button')" :tip="t('enable-play-button-tip')" :default="DEFAULT_APP_CONFIG.enablePlayButton" v-model="config.enablePlayButton" :disabled="!devUnlocked"></CfgSwitch>
+              <CfgSwitch :label="t('dev-perf-overlay')" :tip="t('dev-perf-overlay-tip')" v-model="perfOverlay" :default="false" :disabled="!devUnlocked"></CfgSwitch>
+              <CfgField :label="t('dev-open-log')" :tip="t('dev-open-log-tip')" :default="null">
+                <v-btn size="small" variant="tonal" :disabled="!devUnlocked" @click="openLogDir">{{ t('dev-open-log-btn') }}</v-btn>
+              </CfgField>
+              <CfgField :label="t('dev-reset-ui')" :tip="t('dev-reset-ui-tip')" :default="null">
+                <v-btn size="small" variant="tonal" :disabled="!devUnlocked" @click="resetUiMemory">{{ t('dev-reset-ui-btn') }}</v-btn>
               </CfgField>
             </div>
           </PhiGroup>

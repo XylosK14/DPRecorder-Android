@@ -87,5 +87,17 @@
   "about-role-android": "Android 版 移植 / 维护",
   "about-role-original": "桌面版 原作者",
   "open-upstream-repo": "上游仓库",
-  "about-author-upstream": "DaogeMM（咕的岛鸽）· 桌面版原作者"
+  "about-author-upstream": "DaogeMM（咕的岛鸽）· 桌面版原作者",
+  "developer": "开发者选项",
+  "dev-unlock": "启用开发者选项",
+  "dev-unlock-tip": "只影响本机界面偏好；关掉后这一组除总开关外全部锁住",
+  "dev-perf-overlay": "性能覆盖层",
+  "dev-perf-overlay-tip": "右下角常驻显示 FPS / 堆内存 / DOM 节点数，排查卡顿时用",
+  "dev-open-log": "日志目录",
+  "dev-open-log-tip": "渲染、转谱与诊断的日志都写在这里",
+  "dev-open-log-btn": "打开目录",
+  "dev-reset-ui": "界面记忆",
+  "dev-reset-ui-tip": "清掉折叠状态、侧栏宽度、分区总开关；不动谱面、预设与 config.toml",
+  "dev-reset-ui-btn": "清空记忆",
+  "dev-reset-done": "界面记忆已清空，切页后按初始状态显示"
 }

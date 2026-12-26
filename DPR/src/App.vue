@@ -160,19 +160,55 @@ function navActive(name: string) {
 const settingsNav = computed(() => [{ name: 'settings', icon: 'mdi-cog', label: t('settings') }]);
 
 /**
- * 设置页里「显示隐藏选项」那一条的入口开关：默认藏着，只有 **Ctrl+Shift+点击左栏的「设置」** 才切换。
+ * 开发者选项的捷径：**Ctrl+Shift+点击左栏的「设置」** 直接把它解锁（设置页里也有同一个总开关）。
  * 键与 `SettingsView.vue` 共用。两处各自持有一份 `useStorage` 引用、互相不同步，
  * 所以这里以 localStorage 里的值为准来取反（设置页是导航后才挂载的，挂载时读到的就是新值）。
  */
-const debugRevealed = useStorage<boolean>('phi.debug.revealed', false);
+const devUnlocked = useStorage<boolean>('phi.dev.enabled', false);
 function onSettingsClick(name: string, event: MouseEvent) {
   if (event.ctrlKey && event.shiftKey) {
-    const next = localStorage.getItem('phi.debug.revealed') !== 'true';
-    localStorage.setItem('phi.debug.revealed', String(next));
-    debugRevealed.value = next;
+    const next = localStorage.getItem('phi.dev.enabled') !== 'true';
+    localStorage.setItem('phi.dev.enabled', String(next));
+    devUnlocked.value = next;
   }
   routerPush(name);
 }
+
+/* ---------------------- 开发者选项 · 性能覆盖层 ---------------------- */
+/** 右下角常驻的小块：FPS / 堆内存 / DOM 节点数（`SettingsView` 里那个开关写同一个键） */
+const devPerf = useStorage<boolean>('phi.dev.perf', false);
+const perfText = ref('');
+let perfRaf = 0;
+let perfFrames = 0;
+let perfLast = 0;
+
+function perfLoop(now: number) {
+  if (!perfLast) perfLast = now;
+  perfFrames += 1;
+  // 每 500ms 刷一次数字：逐帧改 DOM 会让覆盖层自己变成卡顿来源
+  if (now - perfLast >= 500) {
+    const fps = Math.round((perfFrames * 1000) / (now - perfLast));
+    const heap = (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory;
+    const mb = heap ? (heap.usedJSHeapSize / 1048576).toFixed(1) : '—';
+    perfText.value = `${fps} FPS · ${mb} MB · ${document.getElementsByTagName('*').length} DOM`;
+    perfFrames = 0;
+    perfLast = now;
+  }
+  perfRaf = requestAnimationFrame(perfLoop);
+}
+
+watch(devPerf, (on) => {
+  cancelAnimationFrame(perfRaf);
+  perfRaf = 0;
+  perfText.value = '';
+  perfFrames = 0;
+  perfLast = 0;
+  if (on) perfRaf = requestAnimationFrame(perfLoop);
+}, { immediate: true });
+
+onUnmounted(() => {
+  cancelAnimationFrame(perfRaf);
+});
 
 /*
  * 渲染页左栏分两级：
@@ -772,6 +808,8 @@ onUnmounted(() => {
         </div>
       </div>
     </Teleport>
+    <!-- 开发者选项·性能覆盖层：只在设置里打开时出现，纯展示、不吃点击 -->
+    <div v-if="devPerf" class="dev-perf">{{ perfText || '…' }}</div>
     <!-- 渲染中关窗口：后端拦下关闭请求后发 `close-render-confirm`，弹窗格式与任务页的取消询问一致 -->
     <v-dialog v-model="closeRenderDialog" width="auto" min-width="400px" class="log-card-bg">
       <v-card class="log-card-only-window">
@@ -891,6 +929,24 @@ html {
   font-weight: 400;
   color: var(--phi-label-caption);
   letter-spacing: 0.02em;
+}
+
+/* 开发者选项·性能覆盖层：右下角一块半透明小字，z-index 高到能压住弹窗背景，
+   但 pointer-events: none —— 永远不挡点击 */
+.dev-perf {
+  position: fixed;
+  right: var(--phi-space-3);
+  bottom: var(--phi-space-3);
+  z-index: 9999;
+  padding: 2px 8px;
+  border: 0.5px solid var(--phi-border-l3);
+  border-radius: var(--phi-radius-sm);
+  background: color-mix(in srgb, var(--phi-bg-layer-1) 82%, transparent);
+  color: var(--phi-label-secondary);
+  font-family: var(--phi-font-mono, ui-monospace, monospace);
+  font-size: 0.68rem;
+  line-height: 16px;
+  pointer-events: none;
 }
 
 .phi-titlebar__spacer {
